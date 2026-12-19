@@ -1,4 +1,7 @@
 data/
+settings.json
+settings.tmp
+dist/
 .env
 .env.*
 !.env.example

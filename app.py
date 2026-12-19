@@ -163,15 +163,30 @@ class Server:
 
     async def answer(self, cfg, q, images, record):
         if cfg["mode"] != "model":
-            hit = self.cache.lookup(q)
+            hit, match = self.cache.lookup(q, cfg["shuffle"])
             if hit is not None:
-                return hit, "cache", []
+                return hit, "cache", [], {"match": match}
             if cfg["mode"] == "offline":
                 raise Problem("仅查缓存，未收录此题")
         async with self.slots:
             answer, trace = await solve(self.session, cfg, q, images, record)
-            self.cache.put(q, answer, cfg["model"])
-            return answer, "model", trace
+            meta = {}
+            author = cfg["model"]
+            if cfg["review"]:
+                reviewer = cfg["review_model"] or author
+                review_cfg = {**cfg, "model": reviewer, "search": "off", "python": False}
+                try:
+                    final, _ = await solve(self.session, review_cfg, q, images, record, draft=answer)
+                except Problem as e:
+                    raise Problem(f"二次复核失败，未更新缓存。{e}") from None
+                same = answer == final
+                if q.type == "multiple" and not same:
+                    same = set(answer.split("#")) == set(final.split("#"))
+                meta["review"] = "confirmed" if same else "corrected"
+                answer = answer if same else final
+                author += " · 复核 " + reviewer
+            self.cache.put(q, answer, author)
+            return answer, "model", trace, meta
 
     async def search(self, req):
         if self.paused:
@@ -207,16 +222,18 @@ class Server:
             else:
                 detail["events"].append(event)
         # Serialize matching cache lookups and recheck SQLite after waiting.
-        lock = self.locks.setdefault(q.key, asyncio.Lock()) if cfg["mode"] == "cache" else asyncio.Lock()
+        permutation = q.permutation if cfg["shuffle"] else None
+        lock_key = (q.type, q.title, permutation) if permutation else q.key
+        lock = self.locks.setdefault(lock_key, asyncio.Lock()) if cfg["mode"] == "cache" else asyncio.Lock()
         try:
             async with asyncio.timeout(cfg["timeout"]):
                 async with lock:
-                    answer, source, trace = await self.answer(cfg, q, images, record if detail else None)
-            entry.update(source=source, tools=trace)
+                    answer, source, trace, meta = await self.answer(cfg, q, images, record if detail else None)
+            entry.update(source=source, tools=trace, **meta)
             if detail:
-                detail["answer"] = answer
+                detail.update(answer=answer, **meta)
             return web.json_response({"code": 1, "question": q.title, "answer": answer,
-                                      "source": source, "tools": trace})
+                                      "source": source, "tools": trace, **meta})
         except TimeoutError:
             entry["msg"] = "答题超时，请检查模型响应速度或调整超时设置"
             raise Problem(entry["msg"])

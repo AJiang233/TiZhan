@@ -22,6 +22,12 @@ const providers = {
 };
 const modes = {cache:"缓存优先",model:"每次调用模型",offline:"仅查缓存"};
 const source = {model:"模型",cache:"缓存",error:"失败"};
+function resultLabel(item){
+  if(item.match==="shuffle")return "乱序缓存";
+  if(item.review==="confirmed")return "复核一致";
+  if(item.review==="corrected")return "复核修正";
+  return source[item.source];
+}
 const conf = $("#settingsForm").elements, entry = $("#entry").elements;
 let settings, page = 1, toastTimer, version = 0;
 function node(tag, text="", cls=""){
@@ -75,6 +81,8 @@ function overview(data){
   $("#upload").hidden=!settings.vision;
   if(!settings.vision)$("#photos").value="";
   $("#strategy").textContent=modes[settings.mode];
+  $("#shuffleStatus").textContent=settings.mode==="model"?"不查缓存":settings.shuffle?"已启用":"关闭";
+  $("#reviewStatus").textContent=settings.mode==="offline"?"仅查缓存":settings.review?(settings.review_model||"沿用初答模型"):"关闭";
   $("#model").textContent=settings.model||"尚未设置";
   $("#search").textContent={off:"关闭",deepseek:"DeepSeek",searxng:"SearXNG",brave:"Brave",tavily:"Tavily"}[settings.search];
   $("#python").textContent=settings.python?"已启用":"关闭";
@@ -84,7 +92,7 @@ function overview(data){
   for(const item of data.recent){
     const row=node("div","","request"), title=node("span",item.title);
     title.title=item.title;
-    row.append(node("time",item.time),title,node("small",item.ms+" ms"),node("b",source[item.source]));
+    row.append(node("time",item.time),title,node("small",item.ms+" ms"),node("b",resultLabel(item)));
     if(item.msg||item.tools?.length) row.append(node("p",item.msg||toolInfo(item.tools)));
     history.append(row);
   }
@@ -100,6 +108,7 @@ function showOptions(){
   $("#countField").hidden=s==="off";
   $("#pythonSettings").hidden=!conf.python.checked;
   $("#visionSettings").hidden=!conf.vision.checked;
+  $("#reviewSettings").hidden=!conf.review.checked;
   $("#budgetField").hidden=!claude||deep||conf.thinking.value!=="enabled";
   $("#summaryField").hidden=deep||protocol==="chat";
   $("#verbosityField").hidden=deep||claude;
@@ -142,6 +151,7 @@ $("#provider").onchange=e=>{
   conf.protocol.value=e.target.value.includes("anthropic.com")?"anthropic":"chat";
   conf.model.value=e.target.value.includes("deepseek.com")?"deepseek-flash":"";
   conf.vision_model.value="";
+  conf.review_model.value="";
   conf.thinking.value=conf.verbosity.value=conf.effort.value="auto";
   conf.summary.checked=false;
   conf.budget.value="";
@@ -154,7 +164,7 @@ conf.base.oninput=()=>{
 };
 conf.search.onchange=()=>{conf.search_key.value="";showOptions();};
 conf.mode.onchange=conf.port.oninput=showOptions;
-for(const k of ["python","vision","protocol","thinking","reuse_key","model","budget"])conf[k].oninput=showOptions;
+for(const k of ["python","vision","review","protocol","thinking","reuse_key","model","budget"])conf[k].oninput=showOptions;
 $("#basicLibs").onclick=()=>conf.libraries.value="math, cmath, statistics, decimal, fractions, itertools";
 $("#scienceLibs").onclick=()=>conf.libraries.value="math, statistics, numpy, scipy";
 $("#exports").parentElement.ontoggle=async e=>{
@@ -170,7 +180,7 @@ $("#settingsForm").onsubmit=async e=>{
   try{
     const data=Object.fromEntries(new FormData(e.target));
     for(const k of ["port","timeout","max_tokens","temperature","top_p","frequency_penalty","presence_penalty","budget","search_count"])data[k]=data[k]===""?null:Number(data[k]);
-    for(const k of ["python","vision","dashboard","summary","reuse_key"])data[k]=conf[k].checked;
+    for(const k of ["python","vision","review","shuffle","dashboard","summary","reuse_key"])data[k]=conf[k].checked;
     if(conf.effort.disabled)data.effort="auto";
     if($("#budgetField").hidden)data.budget=null;
     if($("#summaryField").hidden)data.summary=false;
@@ -224,7 +234,7 @@ $("#test").onsubmit=async e=>{
       reader.readAsDataURL(f);
     })));
     const r=await api("test","POST",data);
-    out.textContent=source[r.source]+" · "+r.answer+(r.tools.length?"\n工具调用　"+toolInfo(r.tools):"");
+    out.textContent=resultLabel(r)+" · "+r.answer+(r.tools.length?"\n工具调用　"+toolInfo(r.tools):"");
   }catch(err){out.className="bad";out.textContent=err.message;}
   finally{button.disabled=false;api("config").then(overview).catch(fail);}
 };
@@ -323,15 +333,16 @@ function traceCard(item){
   const card=node("article","","card trace"), head=node("div","","row");
   card.id="trace-"+item.id;
   card.dataset.stage=stage(item);
-  const status=item.source==="pending"?"处理中":source[item.source]+" · "+item.ms+" ms";
+  const status=item.source==="pending"?"处理中":resultLabel(item)+" · "+item.ms+" ms";
   head.append(node("small",item.time+"  ·  "+item.protocol+"  ·  "+(item.model||"无模型")),node("b",status));
   card.append(head,node("h2",item.title));
   if(item.images)card.append(node("small","附图 "+item.images+" 张"));
   if(item.options.length)card.append(block("题目选项",item.options.join("\n")));
   for(const e of item.events){
     const line=node("div","","event");
-    if(e.kind==="model"){
-      line.append(node("b","第 "+e.turn+" 轮 · 模型返回 · "+e.ms+" ms"));
+    if(e.kind==="model"||e.kind==="review"){
+      const phase=e.kind==="review"?"二次复核":"初答 · 第 "+e.turn+" 轮";
+      line.append(node("b",phase+" · "+e.model+" · "+e.ms+" ms"));
       if(e.reasoning)line.append(block("提供商返回的思考内容或摘要",e.reasoning));
       else line.append(node("p","本轮没有单独返回推理内容。"));
       if(e.output)line.append(block("模型原始输出",e.output,true));

@@ -24,7 +24,8 @@ DEFAULTS = dict(port=17860, mode="cache", base="https://api.openai.com/v1",
                 protocol="chat", thinking="auto", effort="auto", verbosity="auto",
                 frequency_penalty=None, presence_penalty=None, budget=None,
                 vision=False, vision_model="", dashboard=False, libraries="math",
-                search_count=4, reuse_key=False, summary=False)
+                search_count=4, reuse_key=False, summary=False,
+                shuffle=True, review=False, review_model="")
 SECRET = ("key", "search_key", "token")
 
 
@@ -145,6 +146,16 @@ def clean(text):
     return text.strip().replace("\r\n", "\n").replace("\r", "\n")
 
 
+# Only reuse a permutation when option text alone identifies the answer.
+POSITIONAL = re.compile(
+    r"以上|上述|下述各项|前[一二三四两\d]|后[一二三四两\d]|第[一二三四五六七八九十\d]+[项个条]"
+    r"|[上下]一项|最后一项|首项|末项|其余选项|所有选项|[①-⑳]"
+    r"|(?:选项|答案|选择|选|第)\s*[A-Z]|[A-Z]\s*(?:选项|项|正确|错误|都|均)"
+    r"|(?<![a-zA-Z])[A-Z](?:[\s、,，/和或与及+&]+[A-Z])+|(?<![a-zA-Z])[A-F]{2,6}(?![a-zA-Z])"
+    r"|(?i:\b(?:above|below|both|neither|former|latter|option [a-z]|[a-z] (?:and|or) [a-z])\b)"
+)
+
+
 @dataclass(frozen=True)
 class Question:
     title: str
@@ -181,6 +192,18 @@ class Question:
         # Order matters for questions such as "both A and B".
         return json.dumps([self.type, self.title, self.options] + ([self.image_id] if self.image_id else []),
                           ensure_ascii=False)
+
+    @property
+    def permutation(self):
+        if self.type not in ("single", "multiple") or self.image_id or len(self.options) < 2:
+            return None
+        if len(set(self.options)) != len(self.options):
+            return None
+        if any("#" in x or re.fullmatch(r"[a-zA-Z]", x) or "[图片" in x for x in self.options):
+            return None
+        if any(POSITIONAL.search(x) for x in (self.title, *self.options)):
+            return None
+        return tuple(sorted(self.options))
 
     def answer(self, values):
         if isinstance(values, str):
@@ -221,17 +244,40 @@ class Cache:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT UNIQUE NOT NULL,
                 title TEXT, type TEXT, options TEXT, answer TEXT, source TEXT,
                 hits INTEGER DEFAULT 0, updated TEXT)""")
+            db.execute("CREATE INDEX IF NOT EXISTS answers_by_title ON answers(type,title)")
 
     def connect(self):
         db = sqlite3.connect(self.path, isolation_level=None)
         db.row_factory = sqlite3.Row
         return db
 
-    def lookup(self, q):
+    def lookup(self, q, shuffle=False):
         with closing(self.connect()) as db:
             row = db.execute("UPDATE answers SET hits=hits+1 WHERE question=? RETURNING answer",
                              (q.key,)).fetchone()
-            return row[0] if row else None
+            if row:
+                return row[0], "exact"
+            options = q.permutation if shuffle else None
+            if not options:
+                return None, None
+            # Check pre-upgrade rows too. Conflicting answers require a fresh solve.
+            rows = db.execute("SELECT id,question,answer FROM answers WHERE type=? AND title=? ORDER BY id DESC",
+                              (q.type, q.title))
+            match = selected = None
+            for row in rows:
+                fields = json.loads(row["question"])
+                if len(fields) != 3 or tuple(sorted(fields[2])) != options:
+                    continue
+                parts = frozenset(row["answer"].split("#"))
+                if (not parts.issubset(options) or (q.type == "single" and len(parts) != 1)
+                        or (selected is not None and selected != parts)):
+                    return None, None
+                if match is None:
+                    match, selected = row["id"], parts
+            if match is None:
+                return None, None
+            db.execute("UPDATE answers SET hits=hits+1 WHERE id=?", (match,))
+            return "#".join(x for x in q.options if x in selected), "shuffle"
 
     def put(self, q, answer, source):
         with closing(self.connect()) as db:

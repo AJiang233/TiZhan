@@ -190,7 +190,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         await self.configure(mode="model")
         self.reply={"content":'{"answers":["5"]}'}
         self.assertEqual((await self.ask())["answer"],"5")
-        await self.configure(mode="offline")
+        await self.configure(mode="offline",shuffle=False)
         self.assertEqual((await self.ask())["answer"],"5")
         self.assertEqual((await self.ask(dict(Q,options="2\n4\n9\n5")))["code"],0)
         self.assertEqual(len(self.calls),2)
@@ -207,6 +207,85 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         results=await asyncio.gather(*(self.ask() for _ in range(5)))
         self.assertEqual(len(self.calls),1)
         self.assertTrue(all(r["answer"]=="2#5" for r in results))
+
+    async def test_shuffled_cache(self):
+        await self.configure(mode="offline",review=True)
+        self.s.cache.put(Question.parse(Q),"2#5","手动")
+        permuted=dict(Q,options="A. 9\nB. 5\nC. 4\nD. 2")
+        result=await self.ask(permuted)
+        self.assertEqual((result["answer"],result["match"]),("5#2","shuffle"))
+        self.assertEqual(self.s.cache.count(),1)
+        self.assertEqual(self.s.cache.listing()["items"][0]["hits"],1)
+        self.assertEqual((await self.ask(dict(Q,options=["2","4","5","10"])))["code"],0)
+        self.assertEqual((await self.ask(dict(permuted,type="single")))["code"],0)
+        self.assertEqual((await self.ask(dict(permuted,title="另一题")))["code"],0)
+        self.assertFalse(self.calls)
+
+    async def test_shuffle_ambiguous_and_exact_priority(self):
+        await self.configure(mode="offline",vision=True)
+        for prompt,opts in [("单选",["苹果","苹果","香蕉"]),("单选",["2","5","以上皆是"]),
+                            ("单选",["2","5","A 和 B 都对"]),("第一项是？",["2","4","5"]),
+                            ("单选",["A","B","C"]),("单选",["C#","Java","Python"])]:
+            q=dict(title=prompt,type="single",options=opts)
+            self.s.cache.put(Question.parse(q),opts[0],"手动")
+            self.assertEqual((await self.ask(dict(q,options=opts[::-1])))["code"],0)
+        img=dict(Q,images=[PNG])
+        self.s.cache.put(Question.parse(img,[PNG]),"2#5","手动")
+        self.assertEqual((await self.ask(dict(img,options=["9","5","4","2"])))["code"],0)
+        self.s.cache.put(Question.parse(Q),"2#5","手动")
+        self.s.cache.put(Question.parse(dict(Q,options=["5","2","4","9"])),"2","手动")
+        self.assertEqual((await self.ask(dict(Q,options=["9","5","4","2"])))["code"],0)
+        self.assertEqual((await self.ask())["match"],"exact")
+
+    async def test_concurrent_permutations(self):
+        first,second=await asyncio.gather(self.ask(),self.ask(dict(Q,options=["5","4","2","9"])))
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual({first["source"],second["source"]},{"model","cache"})
+        self.assertEqual(set(first["answer"].split("#")),{"2","5"})
+        self.assertEqual(set(second["answer"].split("#")),{"2","5"})
+
+    async def test_review_correction_and_cache(self):
+        await self.configure(review=True,review_model="reviewer",dashboard=True,python=True)
+        first={"choices":[{"message":{"content":'{"answers":["4"]}'}}]}
+        last={"choices":[{"message":self.reply}]}
+        with patch("model.request",new_callable=AsyncMock,side_effect=[first,last]) as mock:
+            result=await self.ask()
+            self.assertEqual((result["answer"],result["review"]),("2#5","corrected"))
+            self.assertEqual((await self.ask())["match"],"exact")
+            self.assertEqual(mock.await_count,2)
+        body=mock.call_args.kwargs["json"]
+        self.assertNotIn("tools",body)
+        self.assertEqual(body["model"],"reviewer")
+        self.assertEqual(json.loads(body["messages"][1]["content"])["draft"],"4")
+        self.assertEqual([e["kind"] for e in self.s.details[1]["events"]],["model","review"])
+        self.assertEqual(self.s.cache.count(),1)
+
+    async def test_review_failure_keeps_previous_answer(self):
+        self.s.cache.put(Question.parse(Q),"5","手动")
+        await self.configure(mode="model",review=True)
+        with patch("model.request",new_callable=AsyncMock,side_effect=[
+                {"choices":[{"message":self.reply}]},{"choices":[{"message":{"content":"{}"}}]}]):
+            result=await self.ask()
+        self.assertEqual(result["code"],0)
+        self.assertIn("复核失败",result["msg"])
+        self.assertEqual(self.s.cache.listing()["items"][0]["answer"],"5")
+
+    async def test_review_image_protocols(self):
+        for protocol in ("anthropic","responses","chat"):
+            await self.configure(mode="model",review=True,protocol=protocol,vision=True,vision_model="vision")
+            def reply(text):
+                if protocol=="anthropic":
+                    return {"content":[{"type":"text","text":text}]}
+                if protocol=="responses":
+                    return {"output":[{"type":"message","content":[{"type":"output_text","text":text}]}]}
+                return {"choices":[{"message":{"content":text}}]}
+            with patch("model.request",new_callable=AsyncMock,side_effect=[
+                    reply(self.reply["content"]),reply('{"answers":["5","2"]}')]) as mock:
+                result=await self.ask(dict(Q,images=[PNG]))
+            self.assertEqual(result["review"],"confirmed")
+            self.assertEqual(result["answer"],"2#5")
+            self.assertEqual(mock.call_args.kwargs["json"]["model"],"vision")
+            self.assertIn(PNG.split(",")[1],str(mock.call_args.kwargs["json"]))
 
     async def test_tools_and_params(self):
         self.do_tools=True

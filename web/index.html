@@ -42,6 +42,7 @@
       <article class="card">
         <div class="row"><h2>当前配置</h2><a href="#settings">修改设置 →</a></div>
         <dl><dt>答题策略</dt><dd id="strategy"></dd><dt>模型</dt><dd id="model"></dd>
+        <dt>乱序缓存匹配</dt><dd id="shuffleStatus"></dd><dt>模型二次复核</dt><dd id="reviewStatus"></dd>
         <dt>联网搜索</dt><dd id="search"></dd><dt>Python 计算</dt><dd id="python"></dd></dl>
       </article>
     </div>
@@ -73,6 +74,14 @@
       <label>答题策略<select name="mode"><option value="cache">缓存优先</option><option value="model">每次调用模型</option><option value="offline">仅查缓存</option></select></label>
       <label>本地端口<input name="port" required type="number" min="1" max="65535"></label>
     </div><p id="modeHelp"></p><p id="portHelp"></p>
+    <label class="check"><input name="shuffle" type="checkbox">选项乱序缓存匹配</label>
+    <p>原顺序未命中时，尝试按单选、多选的选项原文匹配。图片题、重复选项、明显依赖位置的题目和冲突记录只按原顺序查找。</p>
+    <label class="check"><input name="review" type="checkbox">模型二次复核</label>
+    <p>每次新答题增加一次模型请求，与初答共用单题超时。命中缓存不复核。复核失败时不返回初答，也不更新缓存。</p>
+    <div id="reviewSettings">
+      <label>复核模型 ID<input name="review_model" placeholder="留空使用本题的初答模型"></label>
+      <p>复用当前接口、协议、密钥和生成参数。复核会再次发送原题、图片和初答，不调用工具。图片题请选支持视觉的模型。</p>
+    </div>
     <label class="check"><input name="dashboard" type="checkbox">开启详细看板记录</label>
     <p>会在内存中临时保留题目、模型返回的内容和工具参数，关闭即清空。</p></article>
     <article class="card"><h2>模型接口</h2><div class="fields">
