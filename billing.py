@@ -70,7 +70,7 @@ class Bill:
         self.parts = []
         self.answer_id = None
 
-    def record(self, kind, data, at):
+    def record(self, kind, data, at, override=None):
         if kind == "tool":
             provider = data["provider"]
             if provider == "Python":
@@ -84,11 +84,13 @@ class Bill:
             part = dict(kind=kind, model=model if model in RATES else "其他模型", fee=None, peak=peak(at))
             self.parts.append(part)
             try:
-                hit, miss, out, thinking, assumed = tokens(data["usage"], self.protocol)
+                protocol = override["protocol"] if override else self.protocol
+                hit, miss, out, thinking, assumed = tokens(data["usage"], protocol)
             except (TypeError, KeyError, AttributeError, ValueError):
                 return
             part.update(hit=hit, miss=miss, out=out, thinking=thinking, assumed=assumed)
-            if self.official and model in RATES:
+            official = urlsplit(override["base"]).hostname == "api.deepseek.com" if override else self.official
+            if official and model in RATES:
                 h, m, o = RATES[model]
                 factor = 2 if part["peak"] else 1
                 part.update(input_fee=(h*hit+m*miss)*factor, thinking_fee=o*(thinking or 0)*factor,

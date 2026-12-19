@@ -16,7 +16,7 @@ from aiohttp import ClientSession, DummyCookieJar, web
 
 from bank import Cache, Problem, Question, Settings
 from billing import Bill, Ledger
-from model import solve
+from model import balance, check_model, list_models, solve
 from libraries import EXPORTS
 
 ROOT = Path(__file__).resolve().parent
@@ -152,6 +152,18 @@ class Server:
         report = await asyncio.to_thread(self.ledger.report, days, page)
         return web.json_response(dict(report, write_errors=self.billing_errors))
 
+    async def account(self, req):
+        ident = req.query.get("profile", self.settings.active)
+        if ident not in self.settings.profiles:
+            raise Problem("模型配置已变更，请刷新页面")
+        return web.json_response(await balance(self.session, self.settings.profiles[ident]))
+
+    async def provider(self, req):
+        cfg = self.settings.profile(await read_object(req))
+        if req.path == "/api/models":
+            return web.json_response({"models": await list_models(self.session, cfg)})
+        return web.json_response(await check_model(self.session, cfg))
+
     async def libraries(self, req):
         return web.json_response(EXPORTS)
 
@@ -176,7 +188,7 @@ class Server:
             self.cache.put(q, q.answer(fields.get("answer")), "手动")
         return web.json_response({"ok": True})
 
-    async def answer(self, cfg, q, images, record, bill):
+    async def answer(self, cfg, review_cfg, q, images, record, bill):
         if cfg["mode"] != "model":
             hit, match, bill.answer_id = self.cache.lookup(q, cfg["shuffle"])
             if hit is not None:
@@ -187,9 +199,8 @@ class Server:
             answer, trace = await solve(self.session, cfg, q, images, record)
             meta = {}
             author = cfg["model"]
-            if cfg["review"]:
-                reviewer = cfg["review_model"] or author
-                review_cfg = {**cfg, "model": reviewer, "search": "off", "python": False}
+            if review_cfg:
+                reviewer = review_cfg["model"]
                 try:
                     final, _ = await solve(self.session, review_cfg, q, images, record, draft=answer)
                 except Problem as e:
@@ -215,6 +226,8 @@ class Server:
         q = Question.parse(fields, images)
         if images and cfg["vision_model"]:
             cfg = {**cfg, "model": cfg["vision_model"]}
+        review_cfg = self.settings.review_config(cfg, bool(images)) if cfg["review"] else None
+        redact = (cfg["key"], cfg["search_key"], cfg["token"], review_cfg["key"] if review_cfg else "")
         start = time.monotonic()
         bill = Bill(cfg)
         entry = {"time": time.strftime("%H:%M:%S"), "title": q.title[:100], "source": "error"}
@@ -227,15 +240,18 @@ class Server:
             del self.details[20:]
 
         def record(kind, began, **data):
-            bill.record(kind, data, bill.at + timedelta(seconds=began-start))
+            if kind == "review":
+                data["protocol"] = review_cfg["protocol"]
+            bill.record(kind, data, bill.at + timedelta(seconds=began-start),
+                        review_cfg if kind == "review" else None)
             if detail is None or detail not in self.details:
                 return
             event = {"kind": kind, "ms": round((time.monotonic()-began)*1000)}
             for key, value in data.items():
                 text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-                for secret in ("key", "search_key", "token"):
-                    if cfg[secret]:
-                        text = text.replace(cfg[secret], "[已隐藏]")
+                for secret in redact:
+                    if secret:
+                        text = text.replace(secret, "[已隐藏]")
                 event[key] = text[:16000] + ("…（截断）" if len(text) > 16000 else "")
             if kind == "tool" and detail["events"] and detail["events"][-1]["kind"] == "calling":
                 detail["events"][-1] = event
@@ -248,7 +264,7 @@ class Server:
         try:
             async with asyncio.timeout(cfg["timeout"]):
                 async with lock:
-                    answer, source, trace, meta = await self.answer(cfg, q, images, record, bill)
+                    answer, source, trace, meta = await self.answer(cfg, review_cfg, q, images, record, bill)
             entry.update(source=source, tools=trace, **meta)
             if detail:
                 detail.update(answer=answer, **meta)
@@ -311,6 +327,9 @@ class Server:
         app.router.add_patch(r"/api/cache/{id:\d{1,18}}", self.cache_api)
         app.router.add_get("/api/dashboard", self.dashboard)
         app.router.add_get("/api/costs", self.costs)
+        app.router.add_get("/api/balance", self.account)
+        app.router.add_post("/api/models", self.provider)
+        app.router.add_post("/api/check-model", self.provider)
         app.router.add_get("/api/libraries", self.libraries)
         app.router.add_delete("/api/dashboard", self.dashboard)
         app.router.add_post("/api/test", self.search)

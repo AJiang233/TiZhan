@@ -103,40 +103,108 @@ def validate(cfg):
     return cfg
 
 
+MODEL_FIELDS = frozenset(("base", "key", "protocol", "model", "vision_model", "prompt",
+                          "temperature", "top_p", "max_tokens", "extra", "thinking", "effort",
+                          "verbosity", "frequency_penalty", "presence_penalty", "budget", "summary"))
+
+
+def model_fields(cfg):
+    return {key: cfg[key] for key in sorted(MODEL_FIELDS)}
+
+
 class Settings:
     def __init__(self, path):
         self.path = path
         self.cfg = {**DEFAULTS, "token": secrets.token_urlsafe(32)}
+        self.active, self.reviewer = "default", ""
+        self.profiles = {}
         if path.exists():
             saved = json.loads(path.read_text(encoding="utf-8"))
+            self.active = saved.pop("active_profile", "default")
+            self.reviewer = saved.pop("review_profile", "")
+            profiles = saved.pop("profiles", {})
             for k in SECRET:
-                saved[k] = secure(saved[k], True)
+                if k in saved:
+                    saved[k] = secure(saved[k], True)
+            for ident, item in profiles.items():
+                self.profiles[ident] = self.profile({**item, "key": secure(item["key"], True)})
+            if self.profiles:
+                saved.update(model_fields(self.profiles[self.active]))
             self.cfg = validate({**self.cfg, **saved})
-        else:
+        if not self.profiles:
+            self.profiles[self.active] = dict(model_fields(self.cfg), label="默认配置")
+        if not path.exists():
             self.save({})
 
+    def profile(self, data, ident=""):
+        if not isinstance(data, dict) or data.keys() - MODEL_FIELDS - {"label", "copy_from"}:
+            raise Problem("模型配置字段无效")
+        source = data.get("copy_from", ident)
+        if not isinstance(source, str):
+            raise Problem("模型配置编号无效")
+        old = self.profiles.get(source, {})
+        label = data.get("label", old.get("label", ""))
+        if not isinstance(label, str) or len(label.strip()) > 80:
+            raise Problem("配置名称最多 80 字")
+        values = {k:v for k,v in data.items() if k in MODEL_FIELDS}
+        cfg = validate({**DEFAULTS, **old, **values})
+        if "key" not in values and cfg["base"] != old.get("base"):
+            cfg["key"] = ""
+        return dict(model_fields(cfg), label=label.strip())
+
+    def review_config(self, cfg, has_images=False):
+        if self.reviewer:
+            selected = model_fields(self.profiles[self.reviewer])
+            if has_images and selected["vision_model"]:
+                selected["model"] = selected["vision_model"]
+            return {**cfg, **selected, "python": False, "search": "off"}
+        return {**cfg, "model": cfg["review_model"] or cfg["model"], "python": False, "search": "off"}
+
     def save(self, patch):
+        patch = dict(patch)
+        active = patch.pop("active_profile", self.active)
+        reviewer = patch.pop("review_profile", self.reviewer)
+        profiles = dict(self.profiles)
+        if "profiles" in patch:
+            raw = patch.pop("profiles")
+            if not isinstance(raw, dict) or not 1 <= len(raw) <= 40 or any(
+                    not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", k) for k in raw):
+                raise Problem("请保留 1 至 40 个模型配置")
+            profiles = {ident: self.profile(item, ident) for ident, item in raw.items()}
+        if not isinstance(active, str) or active not in profiles or not isinstance(reviewer, str) or (
+                reviewer and reviewer not in profiles):
+            raise Problem("找不到所选的答题或复核配置")
         if patch.keys() - DEFAULTS.keys():
             raise Problem("未知配置字段")
-        cfg = {**self.cfg, **patch}
+        cfg = {**self.cfg, **model_fields(profiles[active]), **patch}
         validate(cfg)
         # Never silently reuse a saved credential at a new provider.
-        if cfg["base"] != self.cfg["base"] and "key" not in patch:
+        if cfg["base"] != profiles[active]["base"] and "key" not in patch:
             cfg["key"] = ""
         if cfg["search"] != self.cfg["search"] and "search_key" not in patch:
             cfg["search_key"] = ""
         if cfg["reuse_key"]:
             cfg["search_key"] = ""
         validate(cfg)
-        saved = {**cfg, **{k: secure(cfg[k]) for k in SECRET}}
+        profiles[active] = dict(model_fields(cfg), label=profiles[active]["label"])
+        if cfg["review"] and reviewer and not profiles[reviewer]["model"]:
+            raise Problem("复核配置缺少模型 ID")
+        saved = {k: v for k, v in cfg.items() if k not in MODEL_FIELDS}
+        saved.update(active_profile=active, review_profile=reviewer, token=secure(cfg["token"]),
+                     search_key=secure(cfg["search_key"]),
+                     profiles={k: dict(p, key=secure(p["key"])) for k,p in profiles.items()})
         tmp = self.path.with_suffix(".tmp")
         with open(tmp, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as f:
             json.dump(saved, f, ensure_ascii=False, indent=2)
         tmp.replace(self.path)
         self.cfg = cfg
+        self.active, self.reviewer, self.profiles = active, reviewer, profiles
 
     def public(self):
         return {**{k: v for k, v in self.cfg.items() if k not in SECRET},
+                "active_profile": self.active, "review_profile": self.reviewer,
+                "profiles": {ident: dict({k:v for k,v in item.items() if k != "key"},
+                                         has_key=bool(item["key"])) for ident,item in self.profiles.items()},
                 "has_key": bool(self.cfg["key"]), "has_search_key": bool(self.cfg["search_key"])}
 
 

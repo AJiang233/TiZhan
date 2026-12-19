@@ -171,6 +171,111 @@ def parameters(cfg):
     return body
 
 
+DEEPSEEK = "https://api.deepseek.com"
+DS_BASES = {DEEPSEEK + suffix for suffix in ("", "/v1", "/anthropic", "/anthropic/v1")}
+
+
+def endpoint(cfg, listing=False):
+    base, key, protocol = cfg["base"], cfg["key"], cfg["protocol"]
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    if base in DS_BASES:
+        if listing:
+            return DEEPSEEK + "/models", headers
+        base = DEEPSEEK + ("/anthropic" if protocol == "anthropic" else "")
+    if protocol == "anthropic":
+        headers = {"anthropic-version": "2023-06-01"}
+        if key:
+            headers["x-api-key"] = key
+        base = base if base.endswith("/v1") else base + "/v1"
+    suffix = {"chat": "/chat/completions", "responses": "/responses", "anthropic": "/messages"}
+    return base + ("/models" if listing else suffix[protocol]), headers
+
+
+async def list_models(session, cfg):
+    url, headers = endpoint(cfg, listing=True)
+    models = {}
+    seen = set()
+    params = {}
+    while True:
+        data = await request(session, "GET", url, "模型列表", headers=headers, params=params, timeout=12)
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise Problem("提供商未返回兼容的模型列表，可手填模型 ID")
+        for obj in data["data"]:
+            if not isinstance(obj, dict):
+                continue
+            ident = obj.get("id")
+            if not isinstance(ident, str) or not ident.strip() or len(ident) > 512:
+                continue
+            item = {"id": ident}
+            name = obj.get("name") or obj.get("display_name")
+            if isinstance(name, str):
+                item["name"] = name[:160]
+            for key in ("context_window", "max_output_tokens"):
+                if type(obj.get(key)) is int and obj[key] > 0:
+                    item[key] = obj[key]
+            if isinstance(obj.get("input_modalities"), list):
+                item["vision"] = "image" in obj["input_modalities"]
+            effort = obj.get("effort")
+            if isinstance(effort, dict) and isinstance(effort.get("supported_levels"), list):
+                item["levels"] = [v for v in effort["supported_levels"] if isinstance(v, str)][:10]
+            if not cfg["key"] or cfg["key"] not in json.dumps(item, ensure_ascii=False):
+                models[ident] = item
+        cursor = data.get("last_id")
+        if not (data.get("has_more") and isinstance(cursor, str) and cursor and
+                cursor not in seen and len(seen) < 9 and cfg["protocol"] == "anthropic"):
+            break
+        seen.add(cursor)
+        params = {"after_id": cursor}
+    return list(models.values())
+
+
+async def balance(session, cfg):
+    if cfg["base"] not in DS_BASES or not cfg["key"]:
+        raise Problem("请选择已保存密钥的 DeepSeek 官方配置")
+    data = await request(session, "GET", DEEPSEEK + "/user/balance", "查询余额",
+                         headers={"Authorization": "Bearer " + cfg["key"]}, timeout=12)
+    if not isinstance(data, dict) or not isinstance(data.get("balance_infos"), list):
+        raise Problem("DeepSeek 未返回余额明细")
+    infos = []
+    for row in data["balance_infos"]:
+        if not isinstance(row, dict) or row.get("currency") not in ("CNY", "USD"):
+            continue
+        info = {"currency": row["currency"]}
+        for k in ("total_balance", "granted_balance", "topped_up_balance"):
+            value = row.get(k)
+            if isinstance(value, str) and re.fullmatch(r"-?\d{1,20}(?:\.\d{1,16})?", value):
+                info[k] = value
+        if "total_balance" in info:
+            infos.append(info)
+    if not infos:
+        raise Problem("DeepSeek 没有返回可识别的余额")
+    available = data.get("is_available")
+    return dict(is_available=available if type(available) is bool else None, balance_infos=infos)
+
+
+async def check_model(session, cfg):
+    if not cfg["model"]:
+        raise Problem("请先填写或选择模型 ID")
+    url, headers = endpoint(cfg)
+    protocol = cfg["protocol"]
+    # No user content, custom instructions, extra payloads or tools in the probe.
+    body = parameters({**cfg, "max_tokens": 128, "extra": {}, "budget": None})
+    prompt = "Reply with OK only."
+    if protocol == "responses":
+        body["input"] = [{"role":"user", "content":prompt}]
+    else:
+        body["messages"] = [{"role":"user", "content":prompt}]
+    start = time.monotonic()
+    data = await request(session, "POST", url, "模型测试", headers=headers, json=body, timeout=25)
+    try:
+        text, _, _, stop = unpack(protocol, data, [])
+    except (TypeError, KeyError, IndexError, AttributeError):
+        raise Problem("已连接，但模型响应与所选协议不匹配") from None
+    if stop in ("failed", "content_filter", "refusal") or not isinstance(text, str) or not text.strip():
+        raise Problem("已连接，但未返回有效文本。请检查模型、协议或思考设置（测试上限 128 Token）")
+    return {"ms": round((time.monotonic()-start)*1000)}
+
+
 def conversation(cfg, q, images, draft=None):
     protocol = cfg["protocol"]
     system = SYSTEM + "\n" + cfg["prompt"]
@@ -196,22 +301,12 @@ def conversation(cfg, q, images, draft=None):
                 content.append({"type": "image_url", "image_url": {"url": url}})
     body = parameters(cfg)
     history = [{"role": "user", "content": content}]
-    base, key = cfg["base"], cfg["key"]
-    if base in ("https://api.deepseek.com", "https://api.deepseek.com/v1",
-                "https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1"):
-        base = "https://api.deepseek.com" + ("/anthropic" if protocol == "anthropic" else "")
-    headers = {"Authorization": "Bearer " + key} if key else {}
+    url, headers = endpoint(cfg)
     if protocol == "anthropic":
-        headers = {"anthropic-version": "2023-06-01"}
-        if key:
-            headers["x-api-key"] = key
-        url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
         body.update(system=system, messages=history)
     elif protocol == "responses":
-        url = base + "/responses"
         body.update(instructions=system, input=history)
     else:
-        url = base + "/chat/completions"
         history.insert(0, {"role": "system", "content": system})
         body.update(messages=history)
     tools = [SEARCH] if cfg["search"] != "off" else []

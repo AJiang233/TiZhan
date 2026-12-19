@@ -101,6 +101,17 @@ dialog::backdrop{background:#10293066}
 .request p{color:var(--muted)}
 #costs{font-variant-numeric:tabular-nums}
 #period{margin:0;width:auto;padding:8px 12px}
+.balance .row,.wrap,.balanceLine{flex-wrap:wrap}
+.balance .row>.row{justify-content:flex-start;max-width:100%}
+#balanceProfile{margin:0;width:auto;max-width:min(320px,100%);padding:8px 12px}
+.balanceLine{display:flex;align-items:center;gap:6px 18px;margin:12px 0;color:var(--muted);font-size:13px}
+.balanceLine strong{font-size:25px;letter-spacing:-.4px;color:var(--accent)}
+.roles{margin:15px 0;padding:12px 15px;border-radius:9px;background:#eef7f4}
+.roles small{color:#23675c}
+.modelActions{justify-content:flex-start;margin-top:16px}
+#providerStatus,#modelMeta,#editingParams{overflow-wrap:anywhere}
+p.bad{color:#ad442f}
+p.success,#modelMeta{color:var(--accent)}
 #costWarning{color:#95551b;background:#fff4dc;padding:12px 18px;border-radius:10px}
 .metrics,.costCharts{display:grid;gap:16px;grid-template-columns:repeat(4,minmax(0,1fr))}
 .metrics .card{padding:19px 20px;overflow-wrap:anywhere}

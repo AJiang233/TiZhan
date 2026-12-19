@@ -66,6 +66,15 @@
   </header>
   <div class="column">
     <div id="costWarning" role="status" hidden></div>
+    <article class="card balance">
+      <div class="row">
+        <h2>DeepSeek 账户余额</h2>
+        <div class="row"><select id="balanceProfile" aria-label="查询余额的模型配置"></select>
+          <button id="balanceRefresh"><i data-icon="refresh"></i>刷新余额</button></div>
+      </div>
+      <div id="balances" aria-live="polite"></div>
+      <p id="balanceStatus"></p>
+    </article>
     <div class="metrics">
       <article class="card"><span id="periodLabel">近 7 天费用</span><strong id="periodFee">—</strong><small id="requests"></small></article>
       <article class="card"><span>今日费用</span><strong id="todayFee">—</strong><small id="tariff"></small></article>
@@ -110,31 +119,56 @@
       <label>答题策略<select name="mode"><option value="cache">缓存优先</option><option value="model">每次调用模型</option><option value="offline">仅查缓存</option></select></label>
       <label>本地端口<input name="port" required type="number" min="1" max="65535"></label>
     </div><p id="modeHelp"></p><p id="portHelp"></p>
+    <label>答题模型<select name="active_profile"></select></label>
     <label class="check"><input name="shuffle" type="checkbox">选项乱序缓存匹配</label>
     <p>原顺序未命中时，尝试按单选、多选的选项原文匹配。图片题、重复选项、明显依赖位置的题目和冲突记录只按原顺序查找。</p>
     <label class="check"><input name="review" type="checkbox">模型二次复核</label>
     <p>每次新答题增加一次模型请求，与初答共用单题超时。命中缓存不复核。复核失败时不返回初答，也不更新缓存。</p>
     <div id="reviewSettings">
-      <label>复核模型 ID<input name="review_model" placeholder="留空使用本题的初答模型"></label>
-      <p>复用当前接口、协议、密钥和生成参数。复核会再次发送原题、图片和初答，不调用工具。图片题请选支持视觉的模型。</p>
+      <label>复核模型<select name="review_profile"></select></label>
+      <label id="legacyReview">同一接口下的复核模型 ID<input name="review_model" placeholder="留空沿用初答模型和参数"></label>
+      <p>选择独立配置会将原题、图片和初答发送给该提供商，沿用所选配置的密钥和生成参数。复核不调用工具。图片题请选支持视觉的模型。</p>
     </div>
     <label class="check"><input name="dashboard" type="checkbox">开启详细看板记录</label>
     <p>会在内存中临时保留题目、模型返回的内容和工具参数，关闭即清空。</p></article>
-    <article class="card"><h2>模型接口</h2><div class="fields">
+    <article class="card" id="profileCard">
+      <div class="row wrap"><h2>模型配置</h2><div class="row wrap">
+        <button type="button" id="addProfile">＋ 新增</button><button type="button" id="copyProfile">复制配置</button>
+        <button type="button" id="removeProfile" class="del">删除</button>
+      </div></div>
+      <p>在这里编辑模型和下方的生成参数。复制配置可沿用同一接口的密钥。点击「保存设置」后所有修改生效。</p>
+      <div class="fields">
+        <label>正在编辑<select id="profilePicker"></select></label>
+        <label>配置名称<input id="profileLabel" maxlength="80" placeholder="例如 日常答题、严谨复核"></label>
+      </div>
+      <div class="row wrap roles"><small id="profileRole"></small><div class="row wrap">
+        <button type="button" class="link" id="useAnswer">设为答题模型</button>
+        <button type="button" class="link" id="useReview">设为复核模型</button>
+      </div></div>
+      <div class="fields">
       <label>提供商<select id="provider"></select></label>
       <label>调用协议<select name="protocol"><option value="chat">Chat Completions</option><option value="responses">OpenAI Responses</option><option value="anthropic">Anthropic Messages</option></select></label>
     </div>
-      <label>模型名称<input name="model" list="modelList" placeholder="填写提供商给出的模型 ID"></label>
-      <datalist id="modelList"></datalist>
       <label>API Base URL<input name="base" type="url" required></label>
       <p id="endpointHelp"></p>
       <label>模型 API Key<input type="password" name="key" autocomplete="new-password"></label>
       <label class="check"><input type="checkbox" id="clearKey">清除已保存的模型密钥</label>
-      <label class="check"><input name="vision" type="checkbox">启用图片题</label>
-      <div id="visionSettings"><label>视觉模型 ID<input name="vision_model" placeholder="留空沿用主模型，使用同一接口和密钥"></label>
-      <p>图片将发送给该模型。保存后请重新复制 OCS 配置，并在 OCS 中开启图片题优化。每张最多 4 MiB，编码后整题不超过 12 MiB。</p></div>
+      <div class="fields">
+        <label>可用模型<select id="availableModels"><option value="">点击刷新获取列表</option></select></label>
+        <label>模型 ID<input name="model" list="modelList" placeholder="选择左侧模型或手动输入"></label>
+        <datalist id="modelList"></datalist>
+      </div>
+      <p id="modelMeta"></p>
+      <div class="row wrap modelActions"><button type="button" id="fetchModels"><i data-icon="refresh"></i>刷新模型列表</button>
+        <button type="button" id="checkModel"><i data-icon="pulse"></i>测试连通性</button></div>
+      <p>测试会调用当前编辑的模型，仅发送固定短消息，最多输出 128 Token，可能产生少量费用。测试不记入答题费用。</p>
+      <p id="providerStatus" role="status"></p>
+      <label class="check"><input name="vision" type="checkbox">启用图片题（全局）</label>
+      <div id="visionSettings"><label>视觉模型 ID<input name="vision_model" list="modelList" placeholder="留空沿用主模型，使用同一接口和密钥"></label>
+      <p>答题和独立复核各自使用所选配置的视觉模型。修改图片题开关后请重新复制 OCS 配置，并在 OCS 中开启图片题优化。每张最多 4 MiB，编码后整题不超过 12 MiB。</p>
+      <p class="bad" id="visionHint" hidden>当前模型仅支持文本。请指定支持图片的视觉模型，避免图片题处理失败。</p></div>
     </article>
-    <article class="card"><h2>思考与生成参数</h2>
+    <article class="card"><h2>思考与生成参数</h2><p id="editingParams"></p>
       <div class="fields">
         <label>思考模式<select name="thinking"><option value="auto">模型默认</option><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
         <label>思考强度<select name="effort"></select></label>
@@ -159,7 +193,7 @@
     <article class="card"><h2>工具调用</h2>
       <p>需要模型支持工具调用。每题最多调用 4 次，开启搜索后查询词会发送给搜索提供商。</p>
       <label>联网搜索<select name="search"><option value="off">关闭</option><option value="deepseek">DeepSeek Search</option><option value="tavily">Tavily</option><option value="brave">Brave Search</option><option value="searxng">SearXNG</option></select></label>
-      <label id="reuseField" class="check"><input type="checkbox" name="reuse_key">复用 DeepSeek 官方模型密钥（清除独立搜索密钥）</label>
+      <label id="reuseField" class="check"><input type="checkbox" name="reuse_key">复用答题配置的 DeepSeek 官方密钥（清除独立搜索密钥）</label>
       <label id="searchKey">搜索 API Key<input type="password" name="search_key" autocomplete="new-password"></label>
       <label id="countField">搜索结果数<input name="search_count" type="number" min="1" max="10" required></label>
       <label id="searx">SearXNG 搜索地址（含 /search）<input type="url" name="searx"></label>

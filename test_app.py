@@ -11,7 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from app import Server, wrapper
-from bank import DEFAULTS, Problem, Question, Settings
+from bank import DEFAULTS, Problem, Question, Settings, secure
 from billing import BEIJING, Bill, Ledger, peak, tokens
 from model import parse_answer, web_search, parameters, conversation, solve
 from sandbox import calculate
@@ -266,6 +266,113 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["totals"]["partial"],1)
         self.assertEqual(data["totals"]["matched"],0)
         self.assertIsNone(data["items"][0]["parts"][0]["fee"])
+
+    async def test_profile_persistence_and_key_scope(self):
+        await self.configure(base="https://api.deepseek.com",key="secret-first",model="deepseek-flash")
+        profiles={"default": {"label":"fast"}, "pro":{"label":"review","copy_from":"default",
+                  "model":"deepseek-v4-pro","thinking":"enabled","effort":"max"},
+                  "custom":{"copy_from":"default","base":"https://example.org","model":"model-b"}}
+        data=await self.configure(profiles=profiles,active_profile="pro",review_profile="default")
+        self.assertNotIn("secret-first",str(data))
+        self.assertFalse(data["settings"]["profiles"]["custom"]["has_key"])
+        saved=Settings(self.s.settings.path)
+        self.assertEqual(saved.active,"pro")
+        self.assertEqual(saved.cfg["effort"],"max")
+        self.assertEqual(saved.cfg["key"],"secret-first")
+        self.assertEqual(saved.review_config(saved.cfg)["model"],"deepseek-flash")
+        if os.name=="nt":
+            self.assertNotIn("secret-first",saved.path.read_text(encoding="utf-8"))
+        for bad in ({"profiles":{}},{"active_profile":"other"},{"review_profile":"bad"},
+                    {"profiles":{"pro":{"token":"bad"}}},{"profiles":{"pro":{"effort":"bogus"}}}):
+            r=await self.client.put("/api/config",json=bad,headers=UI)
+            self.assertEqual(r.status,400)
+        self.assertEqual(self.s.settings.cfg["model"],"deepseek-v4-pro")
+        await self.configure(profiles={"pro":{"key":""}},review_profile="")
+        self.assertFalse(Settings(saved.path).cfg["key"])
+
+    async def test_upgrade_single_profile_and_vision_reviewer(self):
+        path=Path(self.tmp.name)/"legacy.json"
+        old=dict(base="https://api.deepseek.com",protocol="responses",model="deepseek-flash",
+                 key=secure("old-key"),token=secure("old-token"),search_key="",review_model="deepseek-v4-pro")
+        path.write_text(json.dumps(old),encoding="utf-8")
+        s=Settings(path)
+        self.assertEqual(s.review_config(s.cfg)["model"],"deepseek-v4-pro")
+        s.save(dict(profiles={"default":{}, "review":{"copy_from":"default","model":"deepseek-v4-pro",
+                          "vision_model":"deepseek-flash"}},review_profile="review",review=True))
+        s=Settings(path)
+        self.assertEqual(s.review_config(s.cfg,True)["model"],"deepseek-flash")
+        self.assertEqual(s.review_config(s.cfg)["model"],"deepseek-v4-pro")
+        self.assertEqual(s.cfg["token"],"old-token")
+        self.assertEqual(s.review_config(s.cfg)["key"],"old-key")
+        self.assertNotIn("old-key",str(s.public()))
+
+    async def test_cross_provider_review(self):
+        await self.configure(dashboard=True,review=True,review_profile="review",
+            profiles={"default":{}, "review":dict(base="https://api.deepseek.com/anthropic",protocol="anthropic",
+                model="deepseek-v4-pro",key="secret-review",thinking="enabled",effort="max")})
+        first={"choices":[{"message":self.reply}]}
+        final={"content":[{"type":"thinking","thinking":"secret-review"},{"type":"text","text":self.reply["content"]}],
+               "usage":{"input_tokens":100,"cache_read_input_tokens":10,"output_tokens":25}}
+        with patch("model.request",new_callable=AsyncMock,side_effect=[first,final]) as m:
+            self.assertEqual((await self.ask())["review"],"confirmed")
+        a,b=m.call_args_list
+        self.assertEqual(a.kwargs["headers"]["Authorization"],"Bearer test-secret")
+        self.assertEqual(b.args[2],"https://api.deepseek.com/anthropic/v1/messages")
+        self.assertEqual(b.kwargs["headers"]["x-api-key"],"secret-review")
+        self.assertNotIn("Authorization",b.kwargs["headers"])
+        self.assertEqual(b.kwargs["json"]["output_config"]["effort"],"max")
+        self.assertNotIn("secret-review",str(self.s.details))
+        parts=self.s.ledger.report(7,1)["items"][0]["parts"]
+        self.assertIsNone(parts[0]["fee"])
+        self.assertGreater(parts[1]["fee"],0)
+        self.assertEqual(parts[1]["hit"],10)
+
+    async def test_account_and_catalog(self):
+        await self.configure(base="https://api.deepseek.com/anthropic", protocol="anthropic",key="ds-saved")
+        meta={"id":"deepseek-flash","name":"Flash","context_window":1024,"max_output_tokens":512,
+              "input_modalities":["text","image"],"effort":{"supported_levels":["low","high"]}}
+        balance={"is_available":False,"balance_infos":[{"currency":"CNY","total_balance":"0.00",
+                 "granted_balance":"0","topped_up_balance":"0"},{"currency":"USD","total_balance":"0.45"}]}
+        for route in ("balance","models","check-model"):
+            method="GET" if route=="balance" else "POST"
+            self.assertEqual((await self.client.request(method,"/api/"+route)).status,403)
+        with patch("model.request",new_callable=AsyncMock,side_effect=[{"data":[meta,meta]},balance]) as m:
+            r=await self.client.post("/api/models",json={"copy_from":"default"},headers=UI)
+            models=(await r.json())["models"]
+            self.assertEqual(len(models),1)
+            self.assertTrue(models[0]["vision"])
+            self.assertEqual(models[0]["levels"],["low","high"])
+            result=await (await self.client.get("/api/balance?profile=default",headers=UI)).json()
+            self.assertEqual(result,balance)
+        for call,path in zip(m.call_args_list,["/models","/user/balance"]):
+            self.assertEqual(call.args[2],"https://api.deepseek.com"+path)
+            self.assertEqual(call.kwargs["headers"],{"Authorization":"Bearer ds-saved"})
+        self.assertNotIn("ds-saved",str(models)+str(result))
+
+    async def test_provider_probe_safety(self):
+        with patch("model.request",new_callable=AsyncMock,return_value={"data":[]}) as m:
+            self.assertEqual((await self.client.get("/api/balance",headers=UI)).status,400)
+            m.assert_not_called()
+            draft=dict(copy_from="default",base="https://example.org/v1",protocol="anthropic")
+            await self.client.post("/api/models",json=draft,headers=UI)
+            self.assertNotIn("x-api-key",m.call_args.kwargs["headers"])
+            self.assertEqual(m.call_args.args[2],"https://example.org/v1/models")
+        for protocol,reply in [
+            ("chat",{"choices":[{"message":{"content":"OK"}}]}),
+            ("anthropic",{"content":[{"type":"text","text":"OK"}]}),
+            ("responses",{"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]})]:
+            draft=dict(copy_from="default",base="https://api.deepseek.com",key="new-secret",
+                       model="deepseek-flash",protocol=protocol,prompt="private",extra={"tag":"private"})
+            with patch("model.request",new_callable=AsyncMock,return_value=reply) as m:
+                r=await self.client.post("/api/check-model",json=draft,headers=UI)
+                self.assertIn("ms",await r.json())
+                body=m.call_args.kwargs["json"]
+                self.assertNotIn("private",str(body))
+                self.assertNotIn("tools",body)
+                self.assertIn(128,body.values())
+        self.assertEqual(self.s.settings.cfg["key"],"test-secret")
+        self.assertEqual(self.s.cache.count(),0)
+        self.assertFalse(self.s.ledger.report(0,1)["items"])
 
     async def test_ocs_connection_probe(self):
         await self.configure(dashboard=True, review=True)

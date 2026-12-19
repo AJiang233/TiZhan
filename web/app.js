@@ -83,7 +83,7 @@ function overview(data){
   if(!settings.vision)$("#photos").value="";
   $("#strategy").textContent=modes[settings.mode];
   $("#shuffleStatus").textContent=settings.mode==="model"?"不查缓存":settings.shuffle?"已启用":"关闭";
-  $("#reviewStatus").textContent=settings.mode==="offline"?"仅查缓存":settings.review?(settings.review_model||"沿用初答模型"):"关闭";
+  $("#reviewStatus").textContent=settings.mode==="offline"?"仅查缓存":settings.review?(settings.profiles[settings.review_profile]?.model||settings.review_model||"沿用初答模型"):"关闭";
   $("#model").textContent=settings.model||"尚未设置";
   $("#search").textContent={off:"关闭",deepseek:"DeepSeek",searxng:"SearXNG",brave:"Brave",tavily:"Tavily"}[settings.search];
   $("#python").textContent=settings.python?"已启用":"关闭";
@@ -100,24 +100,65 @@ function overview(data){
     history.append(row);
   }
 }
+const profileFields=["model","base","protocol","vision_model","key","temperature","top_p","max_tokens","extra","prompt",
+  "thinking","effort","verbosity","frequency_penalty","presence_penalty","budget","summary"];
+const dsOfficial=base=>/^https:\/\/api\.deepseek\.com(?:\/anthropic)?(?:\/v1)?\/?$/.test(base);
+let drafts={},editing="",catalog=[],providerVersion=0;
+function savedSource(){
+  return settings.profiles[drafts[editing]?.copy_from||editing];
+}
+function hasSavedKey(){
+  const old=savedSource();
+  return old?.has_key&&old.base===conf.base.value.trim()&&!$("#clearKey").checked;
+}
+function profileTitle(p){
+  return [p.label,p.model].filter(Boolean).join(" · ")||"未命名配置";
+}
+function roleInfo(){
+  const active=conf.active_profile.value===editing;
+  const review=conf.review.checked&&conf.review_profile.value===editing;
+  $("#profileRole").textContent=[active?"用于答题":"",review?"用于复核":""].filter(Boolean).join(" · ")||"备用配置";
+  $("#useAnswer").disabled=active;
+  $("#useReview").disabled=review;
+  $("#removeProfile").disabled=Object.keys(drafts).length<=1;
+  $("#legacyReview").hidden=!!conf.review_profile.value;
+  $("#editingParams").textContent="当前配置 · "+profileTitle({label:$("#profileLabel").value,model:conf.model.value})+"。单题超时由所有配置共用。";
+}
+function refreshPickers(active=conf.active_profile.value,review=conf.review_profile.value){
+  const make=()=>Object.entries(drafts).map(([id,p])=>new Option(profileTitle(p),id));
+  $("#profilePicker").replaceChildren(...make());
+  conf.active_profile.replaceChildren(...make());
+  conf.review_profile.replaceChildren(new Option("沿用答题配置",""),...make());
+  $("#profilePicker").value=editing;
+  conf.active_profile.value=active;
+  conf.review_profile.value=review;
+  roleInfo();
+}
 function showOptions(){
   const s=conf.search.value;
-  const official=/^https:\/\/api\.deepseek\.com(\/|$)/.test(conf.base.value);
+  const official=dsOfficial(conf.base.value);
+  const activeBase=conf.active_profile.value===editing?conf.base.value:drafts[conf.active_profile.value]?.base;
   const deep=official||/deepseek/i.test(conf.model.value);
   const protocol=conf.protocol.value, claude=protocol==="anthropic";
-  $("#reuseField").hidden=!(s==="deepseek"&&official);
+  $("#reuseField").hidden=!(s==="deepseek"&&dsOfficial(activeBase));
   if($("#reuseField").hidden)conf.reuse_key.checked=false;
   $("#searchKey").hidden=!["brave","tavily","deepseek"].includes(s)||conf.reuse_key.checked;
   $("#countField").hidden=s==="off";
   $("#pythonSettings").hidden=!conf.python.checked;
   $("#visionSettings").hidden=!conf.vision.checked;
   $("#reviewSettings").hidden=!conf.review.checked;
+  roleInfo();
   $("#budgetField").hidden=!claude||deep||conf.thinking.value!=="enabled";
   $("#summaryField").hidden=deep||protocol==="chat";
   $("#verbosityField").hidden=deep||claude;
   for(const k of ["presence_penalty","frequency_penalty"])conf[k].parentElement.hidden=protocol!=="chat";
   const old=conf.effort.value||"auto";
-  const efforts=deep?["low","high","max"]:claude?["low","medium","high","xhigh","max"]:["minimal","low","medium","high","xhigh","max"];
+  const current=catalog.find(m=>m.id===conf.model.value);
+  const visionID=conf.vision_model.value.trim()||conf.model.value;
+  const visionAvailable=catalog.find(m=>m.id===visionID)?.vision;
+  $("#visionHint").hidden=!(visionAvailable===false||(official&&visionID==="deepseek-v4-pro"));
+  const choices=deep?["low","high","max"]:claude?["low","medium","high","xhigh","max"]:["minimal","low","medium","high","xhigh","max"];
+  const efforts=current?.levels?.length?choices.filter(v=>current.levels.includes(v)):choices;
   const labels={minimal:"极低",low:"低",medium:"中",high:"高",xhigh:"超高",max:"最大"};
   conf.effort.replaceChildren(new Option("默认强度","auto"),...efforts.map(v=>new Option(labels[v]+" · "+v,v)));
   conf.effort.value=efforts.includes(old)?old:"auto";
@@ -125,10 +166,15 @@ function showOptions(){
   $("#endpointHelp").textContent="请求路径 "+({chat:"/chat/completions",responses:"/responses",anthropic:official?"/anthropic/v1/messages":"/v1/messages"}[protocol])+"，切换地址需重新输入密钥。";
   $("#thinkingHelp").textContent=deep?"DeepSeek 默认开启思考。开启时省略温度和惩罚，Flash 的 Top P 最低为 0.95。":claude?"Claude 默认使用自适应思考。旧模型可填写手动预算代替强度，部分新模型不允许关闭思考。":"GPT 使用 reasoning_effort 或 reasoning.effort。部分模型不支持关闭思考或某些强度，遇到 400 请选模型默认。推理模式下省略不兼容的采样参数。";
   const models=deep?["deepseek-flash","deepseek-v4-pro"]:claude?["claude-sonnet-4-6","claude-opus-4-6"]:["gpt-5.4","gpt-5-mini","gpt-4.1"];
-  $("#modelList").replaceChildren(...models.map(n=>new Option(n,n)));
+  $("#modelList").replaceChildren(...(catalog.length?catalog.map(m=>m.id):models).map(n=>new Option(n,n)));
+  $("#availableModels").value=current?.id||"";
+  $("#modelMeta").textContent=current?[current.name,current.context_window?"上下文 "+current.context_window.toLocaleString():"",
+    current.max_output_tokens?"输出上限 "+current.max_output_tokens.toLocaleString():"",
+    current.vision===undefined?"":current.vision?"支持图片":"仅文本输入",
+    current.levels?.length?"思考档位 "+current.levels.join(" / "):""].filter(Boolean).join(" · "):"";
   $("#searx").hidden=s!=="searxng";
   conf.search_key.placeholder=settings.has_search_key&&s===settings.search?"已保存，留空保持不变":"填写搜索服务密钥";
-  conf.key.placeholder=settings.has_key&&conf.base.value===settings.base?"已保存，留空保持不变":"本地模型可留空";
+  conf.key.placeholder=hasSavedKey()?"已保存，留空保持不变":"本地模型可留空";
   $("#modeHelp").textContent={
     cache:"先查本地，未命中时调用模型并缓存答案。",
     model:"每次都请求模型，成功后覆盖已有答案，包括手动纠错记录。",
@@ -136,38 +182,169 @@ function showOptions(){
   }[conf.mode.value];
   $("#portHelp").textContent=Number(conf.port.value)!==Number(location.port||80)?"修改端口后请重启服务，再复制新的 OCS 配置。":"";
 }
-function fillSettings(){
-  for(const [k,v] of Object.entries(settings)){
+function fillFields(values){
+  for(const [k,v] of Object.entries(values)){
     if(!conf[k])continue;
     if(conf[k].type==="checkbox")conf[k].checked=v;
     else conf[k].value=k==="extra"?JSON.stringify(v,null,2):v??"";
   }
-  conf.key.value=conf.search_key.value="";
-  $("#clearKey").checked=false;
-  $("#provider").value=Object.values(providers).includes(settings.base)?settings.base:"";
-  showOptions();
-  if([...conf.effort.options].some(o=>o.value===settings.effort))conf.effort.value=settings.effort;
 }
+function invalidateCatalog(){
+  providerVersion++;catalog=[];
+  $("#availableModels").replaceChildren(new Option("点击刷新获取列表",""));
+  $("#providerStatus").textContent="";
+  $("#fetchModels").disabled=$("#checkModel").disabled=false;
+}
+function beginEdit(id){
+  editing=id;
+  const p=drafts[id];
+  invalidateCatalog();
+  fillFields(p);
+  conf.key.value=p.key||"";
+  $("#clearKey").checked=p.key==="";
+  $("#profileLabel").value=p.label;
+  $("#provider").value=Object.values(providers).includes(p.base)?p.base:"";
+  $("#profilePicker").value=id;
+  showOptions();
+  if([...conf.effort.options].some(o=>o.value===p.effort))conf.effort.value=p.effort;
+}
+function fillSettings(preferred){
+  drafts=structuredClone(settings.profiles);
+  for(const p of Object.values(drafts))delete p.has_key;
+  editing=drafts[preferred]?preferred:settings.active_profile;
+  fillFields(settings);
+  conf.search_key.value="";
+  refreshPickers(settings.active_profile,settings.review_profile);
+  beginEdit(editing);
+}
+function readProfile(){
+  const profile={label:$("#profileLabel").value.trim()};
+  for(const name of profileFields){
+    const el=conf[name];
+    if(el.type==="number")profile[name]=el.value===""?null:el.valueAsNumber;
+    else profile[name]=el.type==="checkbox"?el.checked:el.value.trim();
+  }
+  if(conf.effort.disabled)profile.effort="auto";
+  if($("#budgetField").hidden)profile.budget=null;
+  if($("#summaryField").hidden)profile.summary=false;
+  if($("#verbosityField").hidden)profile.verbosity="auto";
+  if($("#clearKey").checked)profile.key="";
+  else if(!profile.key)delete profile.key;
+  if(drafts[editing].copy_from)profile.copy_from=drafts[editing].copy_from;
+  try{profile.extra=JSON.parse(profile.extra||"{}");}catch{throw Error("额外请求参数必须是有效 JSON");}
+  return profile;
+}
+function stash(){
+  try{
+    drafts[editing]=readProfile();
+    refreshPickers();
+    return true;
+  }catch(e){$("#profilePicker").value=editing;fail(e);return false;}
+}
+$("#profilePicker").onchange=e=>{
+  const id=e.target.value;
+  if(stash())beginEdit(id);
+};
+function addProfile(copy){
+  if(Object.keys(drafts).length>=40)return notify("最多支持 40 个配置",true);
+  if(!stash())return;
+  const id=crypto.randomUUID(),old=drafts[editing];
+  drafts[id]=copy?{...old,copy_from:old.copy_from||editing,label:((old.label||old.model)+" 副本").slice(0,80)}:
+    {label:"新配置",base:providers.OpenAI,model:"",protocol:"chat",vision_model:"",prompt:"",extra:{},
+     temperature:null,top_p:null,max_tokens:null,frequency_penalty:null,presence_penalty:null,
+     budget:null,thinking:"auto",effort:"auto",verbosity:"auto",summary:false};
+  refreshPickers();beginEdit(id);$("#profileLabel").select();
+}
+$("#addProfile").onclick=()=>addProfile(false);
+$("#copyProfile").onclick=()=>addProfile(true);
+$("#removeProfile").onclick=()=>{
+  if(Object.keys(drafts).length<2)return;
+  if(conf.active_profile.value===editing||(conf.review.checked&&conf.review_profile.value===editing))
+    return notify("请先将答题和复核切换到其他配置，再删除此配置。",true);
+  if(!confirm("移除当前模型配置？点击保存设置后生效。"))return;
+  if(conf.review_profile.value===editing)conf.review_profile.value="";
+  delete drafts[editing];editing=conf.active_profile.value;
+  refreshPickers();beginEdit(editing);
+};
+$("#useAnswer").onclick=()=>{conf.active_profile.value=editing;conf.active_profile.onchange();};
+$("#useReview").onclick=()=>{conf.review.checked=true;conf.review_profile.value=editing;showOptions();};
+conf.review_profile.onchange=showOptions;
+conf.active_profile.onchange=()=>{
+  const reused=conf.reuse_key.checked;
+  showOptions();
+  if(reused&&!conf.reuse_key.checked)notify("切换后无法复用答题密钥，请填写独立的 DeepSeek 搜索密钥或关闭搜索。",true);
+};
+function syncTitle(){
+  drafts[editing].label=$("#profileLabel").value.trim();
+  drafts[editing].model=conf.model.value.trim();
+  refreshPickers();
+}
+$("#profileLabel").oninput=syncTitle;
+$("#availableModels").onchange=e=>{
+  if(e.target.value){conf.model.value=e.target.value;syncTitle();showOptions();$("#providerStatus").textContent="";}
+};
+async function providerRequest(test){
+  const status=$("#providerStatus"),v=++providerVersion;
+  status.className="";
+  $("#fetchModels").disabled=$("#checkModel").disabled=true;
+  try{
+    const data=readProfile();
+    data.copy_from=data.copy_from||editing;
+    if(!data.base)throw Error("请先填写接口地址");
+    if(!data.key&&!hasSavedKey()&&Object.values(providers).includes(data.base)&&data.base.startsWith("https:"))
+      throw Error("请先填写 API Key");
+    status.textContent=test?"正在测试模型…":"正在获取可用模型…";
+    const r=await api(test?"check-model":"models","POST",data);
+    if(v!==providerVersion)return;
+    if(test&&data.model!==conf.model.value.trim()){
+      status.textContent="模型已变更，请重新测试。";
+    }else if(test){
+      status.textContent=data.model+" 连接成功 · "+r.ms+" ms";
+    }else{
+      catalog=r.models;
+      $("#availableModels").replaceChildren(new Option(catalog.length?"请选择模型":"没有可用模型",""),
+        ...catalog.map(m=>new Option(m.name&&m.name!==m.id?m.id+" · "+m.name:m.id,m.id)));
+      status.textContent="获取到 "+catalog.length+" 个模型，可下拉选择或手动输入 ID。";
+      showOptions();
+    }
+    status.className="success";
+  }catch(e){
+    if(v===providerVersion){status.textContent=e.message;status.className="bad";}
+  }finally{
+    if(v===providerVersion)$("#fetchModels").disabled=$("#checkModel").disabled=false;
+  }
+}
+$("#fetchModels").onclick=()=>providerRequest(false);
+$("#checkModel").onclick=()=>providerRequest(true);
+conf.key.oninput=()=>{$("#clearKey").checked=false;invalidateCatalog();showOptions();};
+$("#clearKey").onchange=()=>{conf.key.value="";invalidateCatalog();showOptions();};
+conf.protocol.onchange=()=>{invalidateCatalog();showOptions();};
 $("#provider").onchange=e=>{
+  invalidateCatalog();
   conf.base.value=e.target.value;
   conf.key.value="";
+  $("#clearKey").checked=false;
   conf.protocol.value=e.target.value.includes("anthropic.com")?"anthropic":"chat";
   conf.model.value=e.target.value.includes("deepseek.com")?"deepseek-flash":"";
   conf.vision_model.value="";
-  conf.review_model.value="";
   conf.thinking.value=conf.verbosity.value=conf.effort.value="auto";
   conf.summary.checked=false;
   conf.budget.value="";
+  syncTitle();
   showOptions();
   if(!conf.base.value)conf.base.focus();
+  else if(hasSavedKey()||conf.base.value.startsWith("http://127.0.0.1"))providerRequest(false);
 };
 conf.base.oninput=()=>{
+  conf.key.value="";
+  invalidateCatalog();
   $("#provider").value=Object.values(providers).includes(conf.base.value)?conf.base.value:"";
   showOptions();
 };
 conf.search.onchange=()=>{conf.search_key.value="";showOptions();};
 conf.mode.onchange=conf.port.oninput=showOptions;
-for(const k of ["python","vision","review","protocol","thinking","reuse_key","model","budget"])conf[k].oninput=showOptions;
+for(const k of ["python","vision","vision_model","review","thinking","reuse_key","budget"])conf[k].oninput=showOptions;
+conf.model.oninput=()=>{syncTitle();showOptions();$("#providerStatus").textContent="";};
 $("#basicLibs").onclick=()=>conf.libraries.value="math, cmath, statistics, decimal, fractions, itertools";
 $("#scienceLibs").onclick=()=>conf.libraries.value="math, statistics, numpy, scipy";
 $("#exports").parentElement.ontoggle=async e=>{
@@ -181,20 +358,16 @@ $("#exports").parentElement.ontoggle=async e=>{
 $("#settingsForm").onsubmit=async e=>{
   e.preventDefault();
   try{
+    if(!stash())return;
     const data=Object.fromEntries(new FormData(e.target));
-    for(const k of ["port","timeout","max_tokens","temperature","top_p","frequency_penalty","presence_penalty","budget","search_count"])data[k]=data[k]===""?null:Number(data[k]);
-    for(const k of ["python","vision","review","shuffle","dashboard","summary","reuse_key"])data[k]=conf[k].checked;
-    if(conf.effort.disabled)data.effort="auto";
-    if($("#budgetField").hidden)data.budget=null;
-    if($("#summaryField").hidden)data.summary=false;
-    if($("#verbosityField").hidden)data.verbosity="auto";
-    if($("#clearKey").checked)data.key="";
-    else if(!data.key)delete data.key;
+    for(const k of profileFields)delete data[k];
+    data.profiles=drafts;
+    for(const k of ["port","timeout","search_count"])data[k]=Number(data[k]);
+    for(const k of ["python","vision","review","shuffle","dashboard","reuse_key"])data[k]=conf[k].checked;
     if(!data.search_key||$("#searchKey").hidden)delete data.search_key;
-    try{ data.extra=JSON.parse(data.extra.trim()||"{}"); } catch { throw Error("额外请求参数必须是有效 JSON"); }
     const changeImages=data.vision!==settings.vision;
     overview(await api("config","PUT",data));
-    fillSettings();
+    fillSettings(editing);
     notify("设置已保存"+($("#portHelp").textContent?"，新端口重启后生效":"")+(changeImages?"，请重新复制 OCS 配置":""));
   }catch(err){fail(err);}
 };
@@ -305,10 +478,18 @@ async function refresh(){
   overview(await api("config"));
   if(!$("#bank").hidden)await loadBank();
   if(!$("#dashboard").hidden)await loadDashboard();
-  if(!$("#costs").hidden)await loadCosts();
+  if(!$("#costs").hidden){
+    initBalances();
+    await loadCosts();
+  }
 }
 async function navigate(){
   const view=["#settings","#bank","#dashboard","#costs"].includes(location.hash)?location.hash:"#home";
+  if(view!=="#settings"){
+    conf.key.value=conf.search_key.value="";
+    drafts={};editing="";
+    invalidateCatalog();
+  }
   all("main section").forEach(s=>s.hidden="#"+s.id!==view);
   all("nav a").forEach(a=>a.classList.toggle("active",a.hash===view));
   window.scrollTo(0,0);
@@ -347,7 +528,7 @@ function traceCard(item){
     const line=node("div","","event");
     if(e.kind==="model"||e.kind==="review"){
       const phase=e.kind==="review"?"二次复核":"初答 · 第 "+e.turn+" 轮";
-      line.append(node("b",phase+" · "+e.model+" · "+e.ms+" ms"));
+      line.append(node("b",phase+" · "+e.model+(e.protocol?" · "+e.protocol:"")+" · "+e.ms+" ms"));
       if(e.reasoning)line.append(block("提供商返回的思考内容或摘要",e.reasoning));
       else line.append(node("p","本轮没有单独返回推理内容。"));
       if(e.output)line.append(block("模型原始输出",e.output,true));
@@ -388,6 +569,45 @@ $("#clearLogs").onclick=async()=>{
   if(!confirm("清空详细记录？题库缓存不受影响。"))return;
   try{await api("dashboard","DELETE");await loadDashboard();}catch(e){fail(e);}
 };
+let balanceVersion=0;
+function initBalances(){
+  const select=$("#balanceProfile"),previous=select.value;
+  const models=Object.entries(settings.profiles).filter(([,p])=>dsOfficial(p.base)&&p.has_key);
+  select.replaceChildren(...models.map(([id,p])=>new Option(profileTitle(p),id)));
+  for(const id of [previous,settings.active_profile]){
+    if(models.some(([k])=>k===id)){select.value=id;break;}
+  }
+  select.hidden=!models.length;
+  $("#balanceRefresh").hidden=!models.length;
+  loadBalance();
+}
+async function loadBalance(){
+  const v=++balanceVersion,id=$("#balanceProfile").value;
+  const status=$("#balanceStatus"),box=$("#balances"),btn=$("#balanceRefresh");
+  box.replaceChildren();status.className="";
+  if(!id){
+    status.textContent="在服务设置中保存 DeepSeek 官方接口和密钥，即可查询账户余额。";
+    return;
+  }
+  btn.disabled=true;status.textContent="正在查询余额…";
+  try{
+    const result=await api("balance?profile="+encodeURIComponent(id));
+    if(v!==balanceVersion)return;
+    for(const info of result.balance_infos){
+      const line=node("div","","balanceLine");
+      const amount=value=>value===undefined?"—":(info.currency==="USD"?"$":"¥")+value;
+      line.append(node("strong",amount(info.total_balance)),node("span",info.currency),
+        node("span","赠金 "+amount(info.granted_balance)),node("span","充值余额 "+amount(info.topped_up_balance)));
+      box.append(line);
+    }
+    status.textContent=({true:"账户可用",false:"账户不可用，请检查余额"})[result.is_available]||"账户状态未知";
+    status.textContent+=" · 更新于 "+new Date().toLocaleTimeString("zh-CN")+" · 账户余额包含题栈以外的消费";
+    status.className=result.is_available===false?"bad":"";
+  }catch(e){
+    if(v===balanceVersion){status.textContent=e.message;status.className="bad";}
+  }finally{if(v===balanceVersion)btn.disabled=false;}
+}
+$("#balanceRefresh").onclick=$("#balanceProfile").onchange=loadBalance;
 function money(units, digits=6){
   const yuan=units/1e8;
   return "¥"+(yuan && yuan<10**-digits ? yuan.toFixed(8) : yuan.toFixed(digits));
