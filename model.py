@@ -273,11 +273,15 @@ async def solve(session, cfg, q, images=(), record=None, *, draft=None):
         start = time.monotonic()
         data = await request(session, "POST", url, "模型", headers=headers, json=body)
         try:
-            text, reasoning, calls, stop = unpack(protocol, data, history)
-            if record:
-                record("review" if draft is not None else "model", start, model=cfg["model"],
-                       output=text, reasoning=reasoning, usage=data.get("usage", {}),
-                       finish=stop, turn=turn+1)
+            # A malformed answer can still have a billable usage record.
+            text, reasoning, stop = "", "", "invalid"
+            try:
+                text, reasoning, calls, stop = unpack(protocol, data, history)
+            finally:
+                if record and isinstance(data, dict):
+                    record("review" if draft is not None else "model", start, model=cfg["model"],
+                           output=text, reasoning=reasoning, usage=data.get("usage", {}),
+                           finish=stop, turn=turn+1)
             if stop in ("length", "content_filter", "max_tokens", "refusal", "failed", "incomplete"):
                 raise Problem("模型输出被截断或过滤，未写入缓存")
             if not calls:

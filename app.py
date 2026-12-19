@@ -4,15 +4,18 @@ import base64
 import json
 import logging
 import secrets
+import sqlite3
 import sys
 import time
 import webbrowser
+from datetime import timedelta
 from pathlib import Path
 from weakref import WeakValueDictionary
 
 from aiohttp import ClientSession, DummyCookieJar, web
 
 from bank import Cache, Problem, Question, Settings
+from billing import Bill, Ledger
 from model import solve
 from libraries import EXPORTS
 
@@ -87,6 +90,8 @@ class Server:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.settings = Settings(directory / "settings.json")
         self.cache = Cache(directory / "cache.sqlite3")
+        self.ledger = Ledger(self.cache)
+        self.billing_errors = 0
         self.slots = asyncio.Semaphore(4)
         self.locks = WeakValueDictionary()
         self.recent = []
@@ -138,6 +143,15 @@ class Server:
             self.details.clear()
         return web.json_response({"items": self.details, "enabled": self.settings.cfg["dashboard"]})
 
+    async def costs(self, req):
+        try:
+            days = int(req.query.get("days", "7"))
+            page = int(req.query.get("page", "1"))
+        except ValueError:
+            raise Problem("无效的费用统计参数") from None
+        report = await asyncio.to_thread(self.ledger.report, days, page)
+        return web.json_response(dict(report, write_errors=self.billing_errors))
+
     async def libraries(self, req):
         return web.json_response(EXPORTS)
 
@@ -162,9 +176,9 @@ class Server:
             self.cache.put(q, q.answer(fields.get("answer")), "手动")
         return web.json_response({"ok": True})
 
-    async def answer(self, cfg, q, images, record):
+    async def answer(self, cfg, q, images, record, bill):
         if cfg["mode"] != "model":
-            hit, match = self.cache.lookup(q, cfg["shuffle"])
+            hit, match, bill.answer_id = self.cache.lookup(q, cfg["shuffle"])
             if hit is not None:
                 return hit, "cache", [], {"match": match}
             if cfg["mode"] == "offline":
@@ -186,7 +200,7 @@ class Server:
                 meta["review"] = "confirmed" if same else "corrected"
                 answer = answer if same else final
                 author += " · 复核 " + reviewer
-            self.cache.put(q, answer, author)
+            bill.answer_id = self.cache.put(q, answer, author)
             return answer, "model", trace, meta
 
     async def probe(self, req):
@@ -202,6 +216,7 @@ class Server:
         if images and cfg["vision_model"]:
             cfg = {**cfg, "model": cfg["vision_model"]}
         start = time.monotonic()
+        bill = Bill(cfg)
         entry = {"time": time.strftime("%H:%M:%S"), "title": q.title[:100], "source": "error"}
         detail = None
         if cfg["dashboard"]:
@@ -212,6 +227,7 @@ class Server:
             del self.details[20:]
 
         def record(kind, began, **data):
+            bill.record(kind, data, bill.at + timedelta(seconds=began-start))
             if detail is None or detail not in self.details:
                 return
             event = {"kind": kind, "ms": round((time.monotonic()-began)*1000)}
@@ -232,7 +248,7 @@ class Server:
         try:
             async with asyncio.timeout(cfg["timeout"]):
                 async with lock:
-                    answer, source, trace, meta = await self.answer(cfg, q, images, record if detail else None)
+                    answer, source, trace, meta = await self.answer(cfg, q, images, record, bill)
             entry.update(source=source, tools=trace, **meta)
             if detail:
                 detail.update(answer=answer, **meta)
@@ -250,8 +266,14 @@ class Server:
             raise Problem(entry["msg"]) from None
         finally:
             entry["ms"] = round((time.monotonic()-start)*1000)
+            try:
+                entry["cost"] = self.ledger.save(bill, entry["source"])
+            except sqlite3.Error:
+                self.billing_errors += 1
+                logging.error("无法保存费用记录")
             if detail:
-                detail.update(ms=entry["ms"], source=entry["source"], error=entry.get("msg", ""))
+                detail.update(ms=entry["ms"], source=entry["source"], error=entry.get("msg", ""),
+                              cost=entry.get("cost"))
             self.recent.insert(0, entry)
             del self.recent[10:]
 
@@ -288,6 +310,7 @@ class Server:
         app.router.add_delete(r"/api/cache/{id:\d{1,18}}", self.cache_api)
         app.router.add_patch(r"/api/cache/{id:\d{1,18}}", self.cache_api)
         app.router.add_get("/api/dashboard", self.dashboard)
+        app.router.add_get("/api/costs", self.costs)
         app.router.add_get("/api/libraries", self.libraries)
         app.router.add_delete("/api/dashboard", self.dashboard)
         app.router.add_post("/api/test", self.search)

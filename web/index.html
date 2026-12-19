@@ -10,6 +10,7 @@
     <a href="#home"><i data-icon="home"></i>搜题工作台</a>
     <a href="#bank"><i data-icon="db"></i>本地题库<span id="count">0</span></a>
     <a href="#dashboard"><i data-icon="pulse"></i>详细看板</a>
+    <a href="#costs"><i data-icon="costs"></i>费用统计</a>
     <a href="#settings"><i data-icon="settings"></i>服务设置</a>
   </nav>
   <div class="status"><b id="state">正在连接</b><code id="addr"></code></div>
@@ -56,6 +57,41 @@
   <div class="card row"><div><h2 id="captureState">记录已关闭</h2><p>包含题干、模型返回的推理或摘要、实际输出和工具输入输出。不会记录原图。</p></div>
   <button id="capture" class="primary">开启记录</button></div>
   <div id="traces" class="column"></div>
+</section>
+<section id="costs" hidden>
+  <header><div><h1>费用统计</h1><p>按北京时间和 DeepSeek 官方单价估算，实际扣费以账单为准。</p></div>
+    <div class="row"><select id="period" aria-label="统计时段">
+      <option value="1">今天</option><option value="7" selected>近 7 天</option><option value="30">近 30 天</option><option value="0">全部记录</option>
+    </select><button data-refresh><i data-icon="refresh"></i>刷新</button></div>
+  </header>
+  <div class="column">
+    <div id="costWarning" role="status" hidden></div>
+    <div class="metrics">
+      <article class="card"><span id="periodLabel">近 7 天费用</span><strong id="periodFee">—</strong><small id="requests"></small></article>
+      <article class="card"><span>今日费用</span><strong id="todayFee">—</strong><small id="tariff"></small></article>
+      <article class="card"><span>平均每题</span><strong id="averageFee">—</strong><small id="perK"></small></article>
+      <article class="card"><span>本地缓存节省估算</span><strong id="savedFee">—</strong><small id="savedCount"></small></article>
+    </div>
+    <div class="costCharts">
+      <article class="card"><div class="row"><h2>费用构成</h2><small id="mixRange"></small></div>
+        <div id="costBar" aria-hidden="true"></div><div id="mix"></div>
+      </article>
+      <article class="card"><div class="row"><h2>每日费用</h2><small>最近 7 天 · 元</small></div>
+        <div id="week"></div>
+      </article>
+    </div>
+    <article class="card">
+      <div class="row"><h2>逐题明细</h2><small id="billCount"></small></div>
+      <div id="bills"></div>
+      <div class="row"><small id="billPage"></small><div><button id="olderPrev">上一页</button> <button id="olderNext">下一页</button></div></div>
+      <details class="rules"><summary>计费规则与数据说明</summary>
+        <p>金额单位为人民币元。每道题按开始日期归档，每轮调用按发起时段计价。周一至周五 09:00–12:00 和 14:00–18:00 为高峰，周末与节假日按闲时计算。已内置 2026、2027 年放假安排，其他年份仅判断星期和时段。</p>
+        <p>每百万 Token 闲时单价按缓存命中输入、未命中输入、输出依次为 Flash 0.02 / 1 / 4 元，Pro 0.15 / 4.5 / 13.5 元。高峰价翻倍。输出已含思考，未单列思考用量时全部归到其他输出。未报告缓存明细时按未命中估算。</p>
+        <p>独立 DeepSeek Search 每次有效结果计 0.005 元。工具结果回传产生的输入量计入下一轮。仅计已知费用，其他模型和第三方搜索未定价。失败请求保留已知费用。均价按总费用除以成功题数，含缓存命中。</p>
+        <p>本地命中不调用模型。节省金额参考同一条题库记录最近一次完整的模型费用，包含复核与搜索。没有参考价的命中不计入节省额。费用保存在本机，独立于详细看板。<a href="https://api-docs.deepseek.com/zh-cn/quick_start/pricing/" target="_blank" rel="noreferrer">查看官方价格 ↗</a></p>
+      </details>
+    </article>
+  </div>
 </section>
 <section id="bank" hidden>
   <header><div><h1>本地题库</h1><p>查看已缓存的答案，或手动录入和纠错。</p></div>

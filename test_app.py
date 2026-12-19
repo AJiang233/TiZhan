@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
@@ -11,6 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from app import Server, wrapper
 from bank import DEFAULTS, Problem, Question, Settings
+from billing import BEIJING, Bill, Ledger, peak, tokens
 from model import parse_answer, web_search, parameters, conversation, solve
 from sandbox import calculate
 
@@ -31,6 +33,43 @@ class UnitTests(unittest.TestCase):
         with patch("tray.webbrowser.open") as launch:
             menu.dispatch(None, c.WM_COMMAND, 2, 0)
             launch.assert_called_once_with(menu.url+"#settings")
+            menu.dispatch(None, c.WM_COMMAND, 5, 0)
+            launch.assert_called_with(menu.url+"#costs")
+
+    def test_beijing_peak(self):
+        monday = datetime(2026, 12, 21, tzinfo=BEIJING)
+        for h in range(24):
+            self.assertEqual(peak(monday.replace(hour=h)), h in (9,10,11,14,15,16,17))
+        self.assertFalse(peak(datetime(2026, 12, 20, 10, tzinfo=BEIJING)))
+        self.assertFalse(peak(datetime(2027, 2, 8, 10, tzinfo=BEIJING)))
+
+    def test_usage_protocols(self):
+        self.assertEqual(tokens(dict(input_tokens=10, cache_creation_input_tokens=2,
+            cache_read_input_tokens=8, output_tokens=3), "anthropic"), (8,12,3,None,False))
+        self.assertEqual(tokens(dict(prompt_tokens=20, prompt_cache_miss_tokens=12,
+            completion_tokens=3), "chat"), (8,12,3,None,False))
+        self.assertEqual(tokens(dict(input_tokens=20, output_tokens=3), "responses"), (0,20,3,None,True))
+        with self.assertRaises(ValueError):
+            tokens(dict(prompt_tokens=10,prompt_cache_hit_tokens=11,completion_tokens=5), "chat")
+
+    def test_multiple_rounds_and_search_cost(self):
+        at = datetime(2026, 12, 19, 22, tzinfo=BEIJING)
+        bill = Bill(dict(base="https://api.deepseek.com",protocol="responses"),at)
+        for total,hit,out,think in [(615,384,396,343),(4245,896,130,122)]:
+            usage = dict(input_tokens=total,input_tokens_details=dict(cached_tokens=hit),
+                         output_tokens=out,output_tokens_details=dict(reasoning_tokens=think))
+            bill.record("model",dict(model="deepseek-flash",usage=usage),at)
+        for result in ["[]","Error: failed",'[{"title":"private text"}]']:
+            bill.record("tool",dict(provider="deepseek",result=result),at)
+        self.assertEqual(sum(p["fee"] for p in bill.parts),1070960)
+        self.assertNotIn("private text",str(bill.parts))
+
+    def test_pro_peak_cost(self):
+        at = datetime(2026,12,21,10,tzinfo=BEIJING)
+        bill = Bill(dict(base="https://api.deepseek.com", protocol="chat"),at)
+        usage = dict(prompt_tokens=6,prompt_cache_hit_tokens=4,completion_tokens=3)
+        bill.record("review",dict(model="deepseek-v4-pro",usage=usage),at)
+        self.assertEqual(bill.parts[0]["fee"],2*(4*15+2*450+3*1350))
 
     def test_whitelist(self):
         self.assertEqual(calculate("from statistics import mean\nprint(mean([1,3]))","statistics.mean"), "2")
@@ -174,6 +213,59 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wrapper["data"]["title"], "$"+"{title}")
         changed=await self.configure(base="http://localhost:1111/v1")
         self.assertFalse(changed["settings"]["has_key"])
+
+    async def test_billing_without_dashboard(self):
+        await self.configure(base="https://api.deepseek.com", model="deepseek-flash",
+                             key="test-secret",review=True,review_model="deepseek-v4-pro")
+        usage = dict(prompt_tokens=100,prompt_cache_hit_tokens=70,completion_tokens=20,
+                     completion_tokens_details=dict(reasoning_tokens=10))
+        reply = dict(choices=[dict(message=dict(self.reply,reasoning_content="private"))], usage=usage)
+        at = datetime(2026,12,19,22,tzinfo=BEIJING)
+        with patch("billing.now",return_value=at), patch("model.request",new_callable=AsyncMock,return_value=reply):
+            self.assertEqual((await self.ask())["source"],"model")
+            self.assertEqual((await self.ask())["source"],"cache")
+            self.assertEqual((await self.ask(dict(Q,options="2\n4\n9\n5")))["match"],"shuffle")
+            self.assertFalse(self.s.details)
+            data = await (await self.client.get("/api/costs",headers=UI)).json()
+            expected = 70*17+30*550+20*1750
+            self.assertEqual(data["totals"]["fee"],expected)
+            self.assertEqual(data["totals"]["thinking_fee"],10*1750)
+            self.assertEqual(data["totals"]["saved"],2*expected)
+            self.assertEqual(data["totals"]["hits"],2)
+            self.assertEqual(data["items"][-1]["parts"][-1]["kind"],"review")
+            self.assertNotIn("private",str(data))
+            self.assertNotIn("test-secret",str(data))
+            self.s.cache.remove(data["items"][0]["answer_id"])
+        with patch("billing.now",return_value=at+timedelta(days=1)):
+            ledger = Ledger(self.s.cache)
+            self.assertEqual(ledger.report(1,1)["totals"]["fee"],0)
+            self.assertEqual(ledger.report(7,1)["week"][-2]["fee"],expected)
+            self.assertNotIn(Q["title"],str(ledger.report(0,1)))
+
+    async def test_billing_failures(self):
+        await self.configure(base="https://api.deepseek.com",model="deepseek-flash",key="test-secret",review=True)
+        first = dict(choices=[dict(message=self.reply)], usage=dict(prompt_tokens=10,completion_tokens=20))
+        with patch("model.request",new_callable=AsyncMock,side_effect=[first,{"usage":first["usage"]}]):
+            self.assertEqual((await self.ask())["code"],0)
+        data = self.s.ledger.report(7,1)
+        self.assertEqual(data["totals"]["partial"],1)
+        self.assertEqual(data["totals"]["errors"],1)
+        self.assertEqual(len(data["items"][0]["parts"]),2)
+        self.assertGreater(data["totals"]["fee"],0)
+        self.assertIsNone(data["items"][0]["title"])
+
+    async def test_billing_guard_and_unpriced(self):
+        self.assertEqual((await self.client.get("/api/costs")).status,403)
+        for q in ("days=2","page=0","days=q"):
+            self.assertEqual((await self.client.get("/api/costs?"+q,headers=UI)).status,400)
+        await self.ask()
+        for _ in range(15):
+            await self.ask()
+        data = self.s.ledger.report(0,2)
+        self.assertEqual(len(data["items"]),1)
+        self.assertEqual(data["totals"]["partial"],1)
+        self.assertEqual(data["totals"]["matched"],0)
+        self.assertIsNone(data["items"][0]["parts"][0]["fee"])
 
     async def test_ocs_connection_probe(self):
         await self.configure(dashboard=True, review=True)

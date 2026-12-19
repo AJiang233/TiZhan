@@ -253,13 +253,13 @@ class Cache:
 
     def lookup(self, q, shuffle=False):
         with closing(self.connect()) as db:
-            row = db.execute("UPDATE answers SET hits=hits+1 WHERE question=? RETURNING answer",
+            row = db.execute("UPDATE answers SET hits=hits+1 WHERE question=? RETURNING answer,id",
                              (q.key,)).fetchone()
             if row:
-                return row[0], "exact"
+                return row[0], "exact", row["id"]
             options = q.permutation if shuffle else None
             if not options:
-                return None, None
+                return None, None, None
             # Check pre-upgrade rows too. Conflicting answers require a fresh solve.
             rows = db.execute("SELECT id,question,answer FROM answers WHERE type=? AND title=? ORDER BY id DESC",
                               (q.type, q.title))
@@ -271,21 +271,21 @@ class Cache:
                 parts = frozenset(row["answer"].split("#"))
                 if (not parts.issubset(options) or (q.type == "single" and len(parts) != 1)
                         or (selected is not None and selected != parts)):
-                    return None, None
+                    return None, None, None
                 if match is None:
                     match, selected = row["id"], parts
             if match is None:
-                return None, None
+                return None, None, None
             db.execute("UPDATE answers SET hits=hits+1 WHERE id=?", (match,))
-            return "#".join(x for x in q.options if x in selected), "shuffle"
+            return "#".join(x for x in q.options if x in selected), "shuffle", match
 
     def put(self, q, answer, source):
         with closing(self.connect()) as db:
-            db.execute("""INSERT INTO answers(question,title,type,options,answer,source,updated)
+            return db.execute("""INSERT INTO answers(question,title,type,options,answer,source,updated)
                 VALUES(?,?,?,?,?,?,datetime('now','localtime'))
                 ON CONFLICT(question) DO UPDATE SET answer=excluded.answer,
-                source=excluded.source, updated=excluded.updated""",
-                (q.key, q.title, q.type, "\n".join(q.options), answer, source))
+                source=excluded.source, updated=excluded.updated RETURNING id""",
+                (q.key, q.title, q.type, "\n".join(q.options), answer, source)).fetchone()[0]
 
     def remove(self, ident):
         with closing(self.connect()) as db:

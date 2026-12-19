@@ -2,6 +2,7 @@
 const $ = s => document.querySelector(s);
 const all = s => [...document.querySelectorAll(s)];
 const icons = {
+  costs:"M3 5a2 2 0 0 1 2-2h13v4M3 5v14a2 2 0 0 0 2 2h16V7H5a2 2 0 0 1-2-2M21 11h-5a3 3 0 0 0 0 6h5M16 14h.2",
   pulse:"M2 12h5l3-8 4 16 3-8h5",
   home: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
   db: "M3 6a9 3.5 0 1 0 18 0a9 3.5 0 1 0-18 0 M3 6v12a9 3.5 0 0 0 18 0V6 M3 12a9 3.5 0 0 0 18 0",
@@ -92,7 +93,9 @@ function overview(data){
   for(const item of data.recent){
     const row=node("div","","request"), title=node("span",item.title);
     title.title=item.title;
-    row.append(node("time",item.time),title,node("small",item.ms+" ms"),node("b",resultLabel(item)));
+    row.append(node("time",item.time),title);
+    if(item.cost)row.append(node("small",costLabel(item.cost)));
+    row.append(node("small",item.ms+" ms"),node("b",resultLabel(item)));
     if(item.msg||item.tools?.length) row.append(node("p",item.msg||toolInfo(item.tools)));
     history.append(row);
   }
@@ -302,9 +305,10 @@ async function refresh(){
   overview(await api("config"));
   if(!$("#bank").hidden)await loadBank();
   if(!$("#dashboard").hidden)await loadDashboard();
+  if(!$("#costs").hidden)await loadCosts();
 }
 async function navigate(){
-  const view=["#settings","#bank","#dashboard"].includes(location.hash)?location.hash:"#home";
+  const view=["#settings","#bank","#dashboard","#costs"].includes(location.hash)?location.hash:"#home";
   all("main section").forEach(s=>s.hidden="#"+s.id!==view);
   all("nav a").forEach(a=>a.classList.toggle("active",a.hash===view));
   window.scrollTo(0,0);
@@ -336,6 +340,7 @@ function traceCard(item){
   const status=item.source==="pending"?"处理中":resultLabel(item)+" · "+item.ms+" ms";
   head.append(node("small",item.time+"  ·  "+item.protocol+"  ·  "+(item.model||"无模型")),node("b",status));
   card.append(head,node("h2",item.title));
+  if(item.cost)card.append(node("p","预估费用 "+costLabel(item.cost)));
   if(item.images)card.append(node("small","附图 "+item.images+" 张"));
   if(item.options.length)card.append(block("题目选项",item.options.join("\n")));
   for(const e of item.events){
@@ -383,7 +388,120 @@ $("#clearLogs").onclick=async()=>{
   if(!confirm("清空详细记录？题库缓存不受影响。"))return;
   try{await api("dashboard","DELETE");await loadDashboard();}catch(e){fail(e);}
 };
+function money(units, digits=6){
+  const yuan=units/1e8;
+  return "¥"+(yuan && yuan<10**-digits ? yuan.toFixed(8) : yuan.toFixed(digits));
+}
+function costLabel(item){
+  if(!item.partial)return money(item.fee);
+  return item.fee?"已知 "+money(item.fee):"费用未知";
+}
+function costLine(p){
+  const line=node("div","","costLine");
+  const desc=node("div");
+  if(p.kind==="search"){
+    desc.append(node("b","联网搜索 · "+p.provider),node("p",p.success?"已返回结果":"无结果或调用失败"));
+  }else{
+    const label=(p.kind==="review"?"复核":"初答")+" · "+p.model;
+    desc.append(node("b",label+(p.fee===null?"":p.peak?" · 高峰":" · 闲时")));
+    if(p.out!==undefined){
+      desc.append(node("p","输入 "+(p.hit+p.miss)+(p.assumed?"（按未命中估算）":"（命中 "+p.hit+"）")+
+        " · 输出 "+p.out+(p.thinking==null?"（思考未单列）":"（含思考 "+p.thinking+"）")+" Token"));
+      if(p.fee!==null)desc.append(node("p","输入 "+money(p.input_fee)+
+        (p.thinking==null?"":" · 思考 "+money(p.thinking_fee))+" · "+
+        (p.thinking==null?"输出 ":"其他输出 ")+money(p.fee-p.input_fee-p.thinking_fee)));
+    }else desc.append(node("p","未取得有效用量"));
+  }
+  line.append(desc,node("b",p.fee===null?"未计价":money(p.fee)));
+  return line;
+}
+function billRow(item){
+  const row=node("details","","bill"),head=node("summary");
+  row.id="bill-"+item.id;
+  const title=node("span",item.title||(item.source==="error"?"未入库的请求":"题目已删除"));
+  title.title=title.textContent;
+  const tags=node("span","","tags");
+  tags.append(node("small",source[item.source]));
+  if(item.parts.some(p=>p.kind==="search"))tags.append(node("small","联网","webTag"));
+  if(item.parts.some(p=>p.kind==="review"))tags.append(node("small","复核"));
+  head.append(node("time",item.stamp.slice(5)),title,tags,node("b",costLabel(item)));
+  row.append(head);
+  const info=node("div","","costInfo");
+  if(item.title)info.append(node("b",item.title));
+  if(item.source==="cache")info.append(node("p","本地命中，未调用模型。"+
+    (item.saved===null?"缺少同题参考价。":"按最近一次模型费用估算节省 "+money(item.saved,8))));
+  for(const part of item.parts)info.append(costLine(part));
+  if(item.partial)info.append(node("p","请求失败或存在未计价项目，仅合计已知费用。"));
+  info.append(node("p","本题合计　"+(item.partial&&!item.fee?"未知":money(item.fee,8))));
+  row.append(info);
+  return row;
+}
+function costCharts(t,week){
+  const bar=$("#costBar"),mix=$("#mix");
+  bar.replaceChildren();mix.replaceChildren();
+  const values=[t.input_fee,t.thinking_fee,t.fee-t.input_fee-t.thinking_fee-t.search_fee,t.search_fee];
+  ["模型输入","思考","其他输出","联网搜索"].forEach((name,i)=>{
+    const pct=t.fee?values[i]/t.fee*100:0;
+    const part=node("span","","tone"+i),line=node("div");
+    part.style.width=pct+"%";bar.append(part);
+    line.append(node("i","","tone"+i),node("span",name),node("b",money(values[i])),node("small",pct.toFixed(1)+"%"));
+    mix.append(line);
+  });
+  const max=Math.max(1,...week.map(d=>d.fee));
+  $("#week").replaceChildren(...week.map(d=>{
+    const col=node("div"),track=node("div"),fill=node("span");
+    const value=d.fee?money(d.fee,4).slice(1):"0";
+    fill.style.height=d.fee?Math.max(3,d.fee/max*100)+"%":"0";
+    track.append(fill);col.title=d.date+"  "+money(d.fee,8);
+    col.append(node("small",value),track,node("small",d.date.slice(5).replace("-","/")));
+    return col;
+  }));
+}
+let costPage=1,costVersion=0,previousCosts="";
+async function loadCosts(){
+  const id=++costVersion,period=$("#period");
+  const data=await api("costs?days="+period.value+"&page="+costPage);
+  if(id!==costVersion||$("#costs").hidden)return;
+  const key=period.value+"/"+costPage+JSON.stringify(data);
+  if(previousCosts===key)return;
+  const {totals:t,items,week,write_errors}=data;
+  const pages=Math.max(1,Math.ceil(t.requests/15));
+  if(costPage>pages){costPage=pages;return loadCosts();}
+  const n=t.requests-t.errors,avg=n?t.fee/n:0;
+  const range=period.selectedOptions[0].text;
+  $("#periodLabel").textContent=period.value==="1"?"本期费用":range+"费用";
+  $("#periodFee").textContent=money(t.fee);
+  $("#requests").textContent=n+" 题 · 本地命中 "+t.hits+" 次"+(t.errors?" · 失败 "+t.errors+" 次":"");
+  $("#todayFee").textContent=money(t.today);
+  $("#tariff").textContent=data.today+(data.peak?" · 高峰时段":" · 空闲时段");
+  $("#averageFee").textContent=n&&!t.partial?money(avg):"—";
+  $("#perK").textContent=n&&!t.partial?"每千题约 "+money(avg*1000,2):t.partial?"费用不完整":"暂无成功请求";
+  $("#savedFee").textContent=t.hits&&!t.matched?"—":money(t.saved);
+  $("#savedCount").textContent=t.hits?t.matched+" / "+t.hits+" 次命中有参考价":"暂无本地缓存命中";
+  $("#mixRange").textContent=range;
+  const warn=$("#costWarning");
+  warn.hidden=!t.partial&&!write_errors;
+  warn.textContent=(t.partial?t.partial+" 条请求失败或未完整计价，汇总仅含已知费用。":"")+
+    (write_errors?"本次运行有 "+write_errors+" 条费用未能写入，请检查本地存储。":"");
+  costCharts(t,week);
+  $("#billCount").textContent="共 "+t.requests+" 条 · 点击展开";
+  $("#billPage").textContent="第 "+costPage+" / "+pages+" 页";
+  $("#olderPrev").disabled=costPage<=1;$("#olderNext").disabled=costPage>=pages;
+  const list=$("#bills");
+  const cards=items.map(item=>{
+    const row=billRow(item);
+    row.open=!!$("#bill-"+item.id)?.open;
+    return row;
+  });
+  if(!cards.length)cards.push(node("p","这个时段还没有请求。搜题后会自动更新。","empty"));
+  list.replaceChildren(...cards);
+  previousCosts=key;
+}
+$("#period").onchange=()=>{costPage=1;loadCosts().catch(fail);};
+$("#olderPrev").onclick=()=>{costPage--;loadCosts().catch(fail);};
+$("#olderNext").onclick=()=>{costPage++;loadCosts().catch(fail);};
 setInterval(()=>{
+  if(!document.hidden&&!$("#costs").hidden)loadCosts().catch(fail);
   if(!document.hidden&&!$("#dashboard").hidden&&$("#capture").dataset.active==="true")loadDashboard().catch(fail);
 },3500);
 window.onhashchange=navigate;

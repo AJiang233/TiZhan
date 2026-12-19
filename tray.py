@@ -57,9 +57,9 @@ class Tray:
     def menu(self):
         menu = gui.CreatePopupMenu()
         try:
-            items = ["搜题工作台", "服务设置", "详细看板", "本地题库", "",
+            items = ["搜题工作台", "服务设置", "详细看板", "本地题库", "费用统计", "",
                      "恢复服务" if self.server.paused else "暂停服务", "重启服务", "退出题栈"]
-            for i, item in enumerate(items, 1):
+            for i, item in zip((1, 2, 3, 4, 5, 0, 6, 7, 8), items):
                 gui.AppendMenu(menu, c.MF_STRING if item else c.MF_SEPARATOR, i, item)
             x, y = gui.GetCursorPos()
             gui.SetForegroundWindow(self.window)
@@ -76,8 +76,8 @@ class Tray:
                 webbrowser.open(self.url)
         elif msg == c.WM_COMMAND:
             cmd = wparam & 0xffff
-            if 1 <= cmd <= 4:
-                webbrowser.open(self.url + "#" + ["home", "settings", "dashboard", "bank"][cmd-1])
+            if 1 <= cmd <= 5:
+                webbrowser.open(self.url + "#" + ["home", "settings", "dashboard", "bank", "costs"][cmd-1])
             elif cmd in (6, 7, 8):
                 self.loop.call_soon_threadsafe(self.server.control, {6:"toggle", 7:"restart", 8:"stop"}[cmd])
         elif msg == self.recreated:
