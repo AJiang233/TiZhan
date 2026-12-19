@@ -1,0 +1,222 @@
+"""Persistent local settings, question normalization and SQLite cache."""
+import base64
+import json
+import os
+import re
+import secrets
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+
+class Problem(Exception):
+    """Safe to show to the user."""
+
+
+DEFAULTS = dict(port=17860, mode="cache", base="https://api.openai.com/v1",
+                model="", key="", temperature=None, top_p=None, max_tokens=None,
+                extra={}, prompt="", timeout=50, python=False, search="off",
+                search_key="", searx="http://127.0.0.1:8080/search")
+SECRET = ("key", "search_key", "token")
+
+
+def secure(value, decode=False):
+    if not value or os.name != "nt":
+        return value
+    import win32crypt
+    if decode:
+        return win32crypt.CryptUnprotectData(base64.b64decode(value), None, None, None, 1)[1].decode()
+    data = win32crypt.CryptProtectData(value.encode(), "OCS", None, None, None, 1)
+    return base64.b64encode(data).decode()
+
+
+def validate(cfg):
+    for k, v in DEFAULTS.items():
+        if isinstance(v, str) and (not isinstance(cfg[k], str) or len(cfg[k]) > 4096):
+            raise Problem("文本设置格式有误或超过 4096 字符")
+        if isinstance(v, str):
+            cfg[k] = cfg[k].strip()
+    for k in ("key", "search_key"):
+        if cfg[k] and not re.fullmatch(r"[!-~]+", cfg[k]):
+            raise Problem("密钥含有无效字符")
+    for k, low, high in (("port", 1, 65535), ("timeout", 1, 300), ("temperature", 0, 2),
+                         ("top_p", 0, 1), ("max_tokens", 1, 1000000)):
+        n = cfg[k]
+        if n is None and DEFAULTS[k] is None:
+            continue
+        types = (int, float) if k in ("temperature", "top_p") else (int,)
+        if type(n) not in types or not low <= n <= high:
+            raise Problem(f"{k} 应在 {low} 至 {high} 之间")
+    if cfg["mode"] not in ("cache", "model", "offline") or type(cfg["python"]) != bool:
+        raise Problem("无效的答题或工具设置")
+    if cfg["search"] not in ("off", "tavily", "searxng", "brave"):
+        raise Problem("未知的搜索提供商")
+    if cfg["search"] in ("tavily", "brave") and not cfg["search_key"]:
+        raise Problem("请填写搜索服务的 API Key")
+    for k in ("base", "searx"):
+        try:
+            u = urlsplit(cfg[k])
+            if (not u.hostname or u.username is not None or u.query or u.fragment or u.port == 0
+                    or re.search(r"[\s\\]", cfg[k]) or u.scheme not in ("https", "http")
+                    or (u.scheme == "http" and u.hostname not in ("localhost", "127.0.0.1", "::1"))):
+                raise ValueError
+        except ValueError:
+            raise Problem("地址须为 HTTPS 或本机 HTTP，不能附带凭据、查询参数或片段")
+    cfg["base"] = cfg["base"].rstrip("/").removesuffix("/chat/completions")
+    extra = cfg["extra"]
+    reserved = {"model", "messages", "stream", "tools", "tool_choice", "functions",
+                "function_call", "n", "temperature", "top_p", "max_tokens"}
+    if not isinstance(extra, dict) or reserved.intersection(extra) or len(json.dumps(extra)) > 8192:
+        raise Problem("额外参数应为 JSON 对象，不能覆盖模型、消息、工具或已有参数")
+    return cfg
+
+
+class Settings:
+    def __init__(self, path):
+        self.path = path
+        self.cfg = {**DEFAULTS, "token": secrets.token_urlsafe(32)}
+        if path.exists():
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            for k in SECRET:
+                saved[k] = secure(saved[k], True)
+            self.cfg = validate({**self.cfg, **saved})
+        else:
+            self.save({})
+
+    def save(self, patch):
+        if patch.keys() - DEFAULTS.keys():
+            raise Problem("未知配置字段")
+        cfg = {**self.cfg, **patch}
+        validate(cfg)
+        # Never silently reuse a saved credential at a new provider.
+        if cfg["base"] != self.cfg["base"] and "key" not in patch:
+            cfg["key"] = ""
+        if cfg["search"] != self.cfg["search"] and "search_key" not in patch:
+            cfg["search_key"] = ""
+            validate(cfg)
+        saved = {**cfg, **{k: secure(cfg[k]) for k in SECRET}}
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+            json.dump(saved, f, ensure_ascii=False, indent=2)
+        tmp.replace(self.path)
+        self.cfg = cfg
+
+    def public(self):
+        return {**{k: v for k, v in self.cfg.items() if k not in SECRET},
+                "has_key": bool(self.cfg["key"]), "has_search_key": bool(self.cfg["search_key"])}
+
+
+def clean(text):
+    if not isinstance(text, str):
+        raise Problem("题目、选项和答案应为文本")
+    return text.strip().replace("\r\n", "\n").replace("\r", "\n")
+
+
+@dataclass(frozen=True)
+class Question:
+    title: str
+    type: str
+    options: tuple
+
+    @classmethod
+    def parse(cls, fields):
+        title = clean(fields.get("title", ""))
+        kind = clean(fields.get("type") or "unknown").lower()
+        if not title or len(title) > 12000 or len(kind) > 40:
+            raise Problem("请输入题目，题目上限 12000 字")
+        raw = fields.get("options") or []
+        if isinstance(raw, str):
+            raw = raw.splitlines()
+        if not isinstance(raw, list):
+            raise Problem("选项应为分行文本或数组")
+        opts = [clean(x) for x in raw if clean(x)]
+        if len(opts) > 100 or sum(map(len, opts)) > 20000:
+            raise Problem("选项过多或过长")
+        # Strip labels only if they form a consistent A, B, ... sequence.
+        parts = [re.match(r"^([A-Z])[.．、:：)）]\s*(.+)$", x, re.I | re.S) for x in opts]
+        if len(opts) > 1 and all(m and m[1].upper() == chr(65+i) for i, m in enumerate(parts)):
+            opts = [m[2] for m in parts]
+        return cls(title, kind, tuple(opts))
+
+    @property
+    def key(self):
+        # Order matters for questions such as "both A and B".
+        return json.dumps([self.type, self.title, self.options], ensure_ascii=False)
+
+    def answer(self, values):
+        if isinstance(values, str):
+            values = values.split("#") if self.type in ("multiple", "completion") else [values]
+        if not isinstance(values, list) or not values:
+            raise Problem("未得到有效答案")
+        parts = [clean(x) for x in values]
+        if not all(parts) or len("#".join(parts)) > 16000:
+            raise Problem("答案为空或过长")
+        if self.type in ("single", "judgement", "judgment") and len(parts) != 1:
+            raise Problem("单选题和判断题只能有一个答案")
+        if self.type in ("judgement", "judgment"):
+            val = parts[0].lower()
+            if val in ("正确", "对", "是", "true", "√", "✓"):
+                return "正确"
+            if val in ("错误", "错", "否", "false", "×", "✗"):
+                return "错误"
+            raise Problem("判断题应回答正确或错误")
+        if self.type in ("single", "multiple") and self.options:
+            result = []
+            for val in parts:
+                if val not in self.options:
+                    if re.fullmatch("[A-Za-z]", val) and ord(val.upper()) - 65 < len(self.options):
+                        val = self.options[ord(val.upper()) - 65]
+                    else:
+                        raise Problem("答案与选项不匹配，请检查选项或手动修正")
+                if val not in result:
+                    result.append(val)
+            parts = result
+        return "#".join(parts)
+
+
+class Cache:
+    def __init__(self, path):
+        self.path = path
+        with closing(self.connect()) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS answers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT UNIQUE NOT NULL,
+                title TEXT, type TEXT, options TEXT, answer TEXT, source TEXT,
+                hits INTEGER DEFAULT 0, updated TEXT)""")
+
+    def connect(self):
+        db = sqlite3.connect(self.path, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def lookup(self, q):
+        with closing(self.connect()) as db:
+            row = db.execute("UPDATE answers SET hits=hits+1 WHERE question=? RETURNING answer",
+                             (q.key,)).fetchone()
+            return row[0] if row else None
+
+    def put(self, q, answer, source):
+        with closing(self.connect()) as db:
+            db.execute("""INSERT INTO answers(question,title,type,options,answer,source,updated)
+                VALUES(?,?,?,?,?,?,datetime('now','localtime'))
+                ON CONFLICT(question) DO UPDATE SET answer=excluded.answer,
+                source=excluded.source, updated=excluded.updated""",
+                (q.key, q.title, q.type, "\n".join(q.options), answer, source))
+
+    def remove(self, ident):
+        with closing(self.connect()) as db:
+            db.execute("DELETE FROM answers WHERE id=?", (ident,))
+
+    def count(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT count(*) FROM answers").fetchone()[0]
+
+    def listing(self, term="", page=1):
+        where = " WHERE instr(title,?) OR instr(answer,?)" if term else ""
+        args = (term, term) if term else ()
+        with closing(self.connect()) as db:
+            count = db.execute("SELECT count(*) FROM answers"+where, args).fetchone()[0]
+            rows = db.execute("SELECT id,title,type,options,answer,source,hits,updated FROM answers"
+                              +where+" ORDER BY updated DESC, id DESC LIMIT 15 OFFSET ?",
+                              (*args, (page-1)*15))
+            return {"total": count, "items": [dict(row) for row in rows]}

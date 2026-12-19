@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>题栈 · 本地题库</title><link rel="icon" href="/logo.svg"><link rel="stylesheet" href="/app.css">
+<script defer src="/app.js"></script></head>
+<body>
+<aside>
+  <div class="brand"><img src="/logo.svg" width="35" alt="">题栈<small>LOCAL</small></div>
+  <nav>
+    <a href="#home"><i data-icon="home"></i>搜题工作台</a>
+    <a href="#bank"><i data-icon="db"></i>本地题库<span id="count">0</span></a>
+    <a href="#settings"><i data-icon="settings"></i>服务设置</a>
+  </nav>
+  <div class="status"><b id="state">正在连接</b><code id="addr"></code></div>
+</aside>
+<main>
+<section id="home" hidden>
+  <header><div><h1>搜题工作台</h1><p>试答一道题，检查模型与本地缓存的返回结果。</p></div>
+    <button data-refresh><i data-icon="refresh"></i>刷新</button></header>
+  <div class="grid">
+    <form id="test" class="card">
+      <div class="row"><h2>题目测试</h2><button type="button" class="link" id="example">填入示例</button></div>
+      <div id="kinds"></div>
+      <label>题干<textarea required name="title" rows="4" maxlength="12000" placeholder="在此输入或粘贴题目…"></textarea></label>
+      <label>选项 <small>每行一个，无选项可留空</small><textarea rows="5" name="options" placeholder="A. 第一项&#10;B. 第二项&#10;C. 第三项&#10;D. 第四项"></textarea></label>
+      <div class="row end"><button type="reset">清空</button><button class="primary" id="ask"><i data-icon="search"></i>开始搜题</button></div>
+      <output id="result" hidden></output>
+    </form>
+    <div class="column">
+      <article class="card connect">
+        <svg viewBox="0 0 140 140" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2">
+          <path d="M8 87 74 52l66 35-66 35zM8 70l66-35 66 35-66 35zM8 53l66-35 66 35-66 35z" fill="#195953"/>
+          <path d="M8 87V53m132 34V53m-66 69V88m0-70v35M8 53h132" stroke-dasharray="3 4"/>
+          <circle cx="74" cy="53" r="4" fill="currentColor"/></g></svg>
+        <strong>OCS</strong><h2>接入本地题库</h2>
+        <p>复制配置，粘贴到 OCS 的<br>「题库配置」中并保存。</p>
+        <button id="copy"><i data-icon="copy"></i>复制题库配置</button>
+        <details><summary>连接说明</summary>请允许脚本访问 127.0.0.1，并保持本地服务运行。配置包含本机访问令牌，请勿分享。<a href="https://docs.ocsjs.com/docs/work" target="_blank" rel="noreferrer">官方教程 ↗</a></details>
+      </article>
+      <article class="card">
+        <div class="row"><h2>当前配置</h2><a href="#settings">修改设置 →</a></div>
+        <dl><dt>答题策略</dt><dd id="strategy"></dd><dt>模型</dt><dd id="model"></dd>
+        <dt>联网搜索</dt><dd id="search"></dd><dt>Python 计算</dt><dd id="python"></dd></dl>
+      </article>
+    </div>
+  </div>
+  <article class="card history"><div class="row"><h2>最近请求</h2><small>本次运行 · 最近 10 条</small></div>
+    <div id="recent"></div></article>
+</section>
+<section id="bank" hidden>
+  <header><div><h1>本地题库</h1><p>查看已缓存的答案，或手动录入和纠错。</p></div>
+  <button id="add" class="primary">＋ 新增题目</button></header>
+  <article class="card">
+    <div class="row"><input id="filter" type="search" placeholder="搜索题干或答案" maxlength="300" aria-label="搜索题库"><button data-refresh><i data-icon="refresh"></i>刷新</button></div>
+    <div id="list"></div>
+    <div class="row"><small id="summary"></small><div><button id="prev">上一页</button> <button id="next">下一页</button></div></div>
+  </article>
+</section>
+<section id="settings" hidden>
+  <header><div><h1>服务设置</h1><p>密钥只保存在本机，OCS 配置不包含提供商密钥。</p></div>
+  <button class="primary" form="settingsForm">保存设置</button></header>
+  <form id="settingsForm" class="column" autocomplete="off">
+    <article class="card"><h2>答题与服务</h2><div class="fields">
+      <label>答题策略<select name="mode"><option value="cache">缓存优先</option><option value="model">每次调用模型</option><option value="offline">仅查缓存</option></select></label>
+      <label>本地端口<input name="port" required type="number" min="1" max="65535"></label>
+    </div><p id="modeHelp"></p><p id="portHelp"></p></article>
+    <article class="card"><h2>模型接口</h2><div class="fields">
+      <label>提供商<select id="provider"></select></label>
+      <label>模型名称<input name="model" placeholder="填写提供商给出的模型 ID"></label>
+    </div>
+      <label>API Base URL<input name="base" type="url" required></label>
+      <p>兼容 OpenAI Chat Completions，自动追加 /chat/completions。切换地址需重新输入密钥。</p>
+      <label>模型 API Key<input type="password" name="key" autocomplete="new-password"></label>
+      <label class="check"><input type="checkbox" id="clearKey">清除已保存的模型密钥</label>
+      <div class="fields">
+        <label>Temperature<input name="temperature" type="number" min="0" max="2" step="any" placeholder="跟随模型默认"></label>
+        <label>Top P<input name="top_p" type="number" min="0" max="1" step="any" placeholder="跟随模型默认"></label>
+        <label>Max tokens<input name="max_tokens" type="number" min="1" max="1000000" placeholder="跟随模型默认"></label>
+        <label>单题总超时（秒）<input name="timeout" type="number" min="1" max="300" required></label>
+      </div>
+      <details><summary>更多模型参数与提示词</summary>
+        <label>额外请求参数（JSON 对象）<textarea name="extra" rows="3"></textarea></label>
+        <label>补充系统提示词<textarea name="prompt" rows="3" placeholder="例如，涉及数字时保留两位小数"></textarea></label>
+      </details>
+    </article>
+    <article class="card"><h2>工具调用</h2>
+      <p>需要模型支持工具调用。每题最多调用 4 次，开启搜索后查询词会发送给搜索提供商。</p>
+      <label>联网搜索<select name="search"><option value="off">关闭</option><option value="tavily">Tavily</option><option value="brave">Brave Search</option><option value="searxng">SearXNG</option></select></label>
+      <label id="searchKey">搜索 API Key<input type="password" name="search_key" autocomplete="new-password"></label>
+      <label id="searx">SearXNG 搜索地址（含 /search）<input type="url" name="searx"></label>
+      <label class="check"><input name="python" type="checkbox">启用受限 Python 计算</label>
+      <p>用系统 Python 独立进程执行受限语法，仅允许 math，限制 3 秒、128 MiB。没有虚拟机级隔离，请仅在信任输入来源时开启。</p>
+    </article>
+    <div class="row"><button type="button" id="stop" class="del">停止服务</button><button class="primary">保存设置</button></div>
+  </form>
+</section>
+</main>
+<dialog id="edit"><form id="entry">
+  <div class="row"><h2 id="editTitle"></h2><button type="button" class="link close">关闭</button></div>
+  <label>题型<select name="type"></select></label>
+  <label>题干<textarea name="title" rows="3" required></textarea></label>
+  <label>选项 <small>每行一个，顺序与原题一致</small><textarea name="options" rows="4"></textarea></label>
+  <label>答案 <small>多选或多空用 # 分隔，选择题建议填选项原文</small><textarea name="answer" required rows="3"></textarea></label>
+  <p>相同题型、题干与选项的记录将被更新。</p>
+  <div class="row end"><button class="primary">保存答案</button></div>
+</form></dialog>
+<dialog id="manual"><h2>手动复制配置</h2><textarea readonly rows="9" aria-label="OCS 配置"></textarea><button class="close">关闭</button></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

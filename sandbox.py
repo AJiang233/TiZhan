@@ -1,0 +1,53 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def limit_windows(process):
+    import win32api
+    import win32job as job
+    group = job.CreateJobObject(None, "")
+    info = job.QueryInformationJobObject(group, job.JobObjectExtendedLimitInformation)
+    basic = info["BasicLimitInformation"]
+    basic["LimitFlags"] = (job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+                           job.JOB_OBJECT_LIMIT_PROCESS_MEMORY |
+                           job.JOB_OBJECT_LIMIT_ACTIVE_PROCESS)
+    basic["ActiveProcessLimit"] = 1
+    info["ProcessMemoryLimit"] = 128 << 20
+    job.SetInformationJobObject(group, job.JobObjectExtendedLimitInformation, info)
+    handle = win32api.OpenProcess(0x0101, False, process.pid)  # SET_QUOTA | TERMINATE
+    try:
+        job.AssignProcessToJobObject(group, handle)
+    finally:
+        handle.Close()
+    return group
+
+
+def calculate(code):
+    if not isinstance(code, str) or not 0 < len(code) <= 4096:
+        return "Error: expected 1 to 4096 characters"
+    args = [sys.executable, "-I", "-S", "-B", "-X", "utf8", str(Path(__file__).with_name("worker.py").resolve())]
+    windows = os.name == "nt"
+    env = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if windows else {}
+    with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
+        args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW if windows else 0,
+    ) as proc:
+        group = None
+        try:
+            # Child cannot see any model input until limits are installed.
+            if windows:
+                group = limit_windows(proc)
+            out, err = proc.communicate(code.encode(), timeout=3)
+            result = (err if proc.returncode else out).decode("utf-8", "replace").strip()
+            return result[:4096] or ("Error: resource limit" if proc.returncode else "No output. Use print().")
+        except subprocess.TimeoutExpired:
+            return "Error: time limit"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if group is not None:
+                group.Close()
