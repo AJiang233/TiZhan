@@ -106,8 +106,9 @@ class Server:
             raise web.HTTPForbidden()
         origin = "http://" + req.host
         if req.path == "/search":
-            if not secrets.compare_digest(req.headers.get("X-OCS-Token", "").encode(),
-                                          self.settings.cfg["token"].encode()):
+            # OCS probes the configured URL with HEAD (or GET), without wrapper headers.
+            if req.method not in ("HEAD", "GET") and not secrets.compare_digest(
+                    req.headers.get("X-OCS-Token", "").encode(), self.settings.cfg["token"].encode()):
                 raise web.HTTPForbidden(text="OCS 令牌无效，请重新复制配置")
         else:
             if req.headers.get("Origin", origin) != origin:
@@ -187,6 +188,9 @@ class Server:
                 author += " · 复核 " + reviewer
             self.cache.put(q, answer, author)
             return answer, "model", trace, meta
+
+    async def probe(self, req):
+        return web.Response(text="OK")
 
     async def search(self, req):
         if self.paused:
@@ -288,6 +292,7 @@ class Server:
         app.router.add_delete("/api/dashboard", self.dashboard)
         app.router.add_post("/api/test", self.search)
         app.router.add_post("/api/{action:stop|pause|resume|restart}", self.manage)
+        app.router.add_get("/search", self.probe)  # aiohttp also registers HEAD
         app.router.add_post("/search", self.search)
         return app
 

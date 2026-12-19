@@ -175,6 +175,24 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         changed=await self.configure(base="http://localhost:1111/v1")
         self.assertFalse(changed["settings"]["has_key"])
 
+    async def test_ocs_connection_probe(self):
+        await self.configure(dashboard=True, review=True)
+        origin = {"Origin": "https://course.example"}
+        for method, body in (("HEAD", ""), ("GET", "OK")):
+            r = await self.client.request(method, "/search?t=12345&title=ignored", headers=origin)
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.text(), body)
+            self.assertEqual(r.headers["Cache-Control"], "no-store")
+            self.assertNotIn("Access-Control-Allow-Origin", r.headers)
+            blocked = await self.client.request(method, "/search", headers={"Host":"wrong.local"})
+            self.assertEqual(blocked.status, 403)
+        for headers in (origin, {**origin, "X-OCS-Token":"wrong"}):
+            r = await self.client.post("/search?t=12345", json=Q, headers=headers)
+            self.assertEqual(r.status, 403)
+        self.assertFalse(self.calls or self.s.recent or self.s.details or self.s.cache.count())
+        r = await self.client.post("/search", json=Q, headers={**origin, **self.auth})
+        self.assertEqual((await r.json())["answer"], "2#5")
+
     async def test_guard(self):
         for headers in [{},dict(UI,Origin="https://wrong.local"),dict(UI,Host="wrong.local")]:
             self.assertEqual((await self.client.get("/api/ocs",headers=headers)).status,403)
