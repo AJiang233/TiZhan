@@ -6,20 +6,20 @@
 
 ## 下载与升级
 
-**首次使用**请下载 Release 附件中的 `TiZhan-v1.0.1-Windows.zip`，完整解压到有写入权限的目录。压缩包是带启动脚本的 Python 源码包，需另装 Python 3.11 或更高版本。请勿在压缩包预览窗口内直接运行。首次安装依赖需要网络，日常使用本地缓存不需要网络。
+**首次使用**请下载 [TiZhan-v1.1.0-Windows.zip](https://github.com/AJiang233/TiZhan/releases/download/v1.1.0/TiZhan-v1.1.0-Windows.zip)，完整解压到有写入权限的目录。压缩包是带启动脚本的 Python 源码包，需另装 Python 3.11 或更高版本。请勿在压缩包预览窗口内直接运行。首次安装依赖需要网络，日常使用本地缓存不需要网络。
 
 在 PowerShell 中可先确认 Python 和 pip 能用。下载包的 SHA256 可与 Release 页面列出的值核对。
 
 ```powershell
 python --version
 python -m pip --version
-Get-FileHash -Algorithm SHA256 -LiteralPath .\TiZhan-v1.0.1-Windows.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\TiZhan-v1.1.0-Windows.zip
 ```
 
 **已有用户**按以下顺序升级，原来的文字题缓存可直接参与乱序匹配。
 
 1. 右键托盘图标选择「退出题栈」。替换源码前请完全退出，仅点「重启服务」不会重新加载 Python 源文件。
-2. 把整个 `data` 文件夹备份到私人目录。它包含密钥、访问令牌和题库，请勿发到 GitHub。
+2. 把整个 `data` 文件夹备份到私人目录。它包含密钥、访问令牌、题库和费用记录，请勿发到 GitHub。v1.1.0 首次保存设置后会使用多模型格式，回退到旧版时请恢复备份的 `settings.json`。
 3. 将新版解压到新目录，再将旧版 `data` 文件夹复制到新版 `app.py` 旁边。使用 Git 的用户也可在工作区干净时执行 `git pull --ff-only`。
 4. 重新启动，检查设置与题数。新增设置按默认值补齐。沿用原端口、令牌和图片开关时，原 OCS 配置可继续用。
 5. 换电脑或 Windows 账号时，只迁移 `cache.sqlite3`，重新填写密钥并复制 OCS 配置。旧账号的 DPAPI 密文可能无法在新环境解开。
@@ -141,7 +141,7 @@ python app.py --port 17861 --no-tray
 
 ## 费用统计
 
-在管理页左侧或 Windows 托盘菜单打开[费用统计](http://127.0.0.1:17860/#costs)。此功能需要包含 `billing.py` 的新版源码。旧版 v1.0.1 的安装包没有该模块。更新源码后请退出题栈再启动。
+在管理页左侧或 Windows 托盘菜单打开[费用统计](http://127.0.0.1:17860/#costs)。此功能从 v1.1.0 开始提供。
 
 保存 DeepSeek 官方配置和密钥后，进入费用统计页会请求 [DeepSeek 账户余额](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/)。可切换查询配置或点击「刷新余额」。余额只在进入页面、手动刷新或切换账户时更新，不随本地统计轮询，不写入账本。充值余额、赠金和总余额按接口返回的币种分别展示。同一账号的多个配置可能共享余额，不能累加。账户余额反映该账号全部消费，本地估算只统计题栈处理的题目。
 
