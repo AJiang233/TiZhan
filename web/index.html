@@ -9,6 +9,7 @@
   <nav>
     <a href="#home"><i data-icon="home"></i>搜题工作台</a>
     <a href="#bank"><i data-icon="db"></i>本地题库<span id="count">0</span></a>
+    <a href="#dashboard"><i data-icon="pulse"></i>详细看板</a>
     <a href="#settings"><i data-icon="settings"></i>服务设置</a>
   </nav>
   <div class="status"><b id="state">正在连接</b><code id="addr"></code></div>
@@ -16,12 +17,13 @@
 <main>
 <section id="home" hidden>
   <header><div><h1>搜题工作台</h1><p>试答一道题，检查模型与本地缓存的返回结果。</p></div>
-    <button data-refresh><i data-icon="refresh"></i>刷新</button></header>
+    <div class="row"><button id="pause">暂停服务</button><button data-refresh><i data-icon="refresh"></i>刷新</button></div></header>
   <div class="grid">
     <form id="test" class="card">
       <div class="row"><h2>题目测试</h2><button type="button" class="link" id="example">填入示例</button></div>
       <div id="kinds"></div>
-      <label>题干<textarea required name="title" rows="4" maxlength="12000" placeholder="在此输入或粘贴题目…"></textarea></label>
+      <label>题干<textarea name="title" rows="4" maxlength="12000" placeholder="在此输入或粘贴题目…"></textarea></label>
+      <label id="upload" hidden>附加图片 <small>最多 8 张，按顺序对应 [图片1]、[图片2]…</small><input type="file" id="photos" multiple accept="image/png,image/jpeg,image/webp,image/gif"></label>
       <label>选项 <small>每行一个，无选项可留空</small><textarea rows="5" name="options" placeholder="A. 第一项&#10;B. 第二项&#10;C. 第三项&#10;D. 第四项"></textarea></label>
       <div class="row end"><button type="reset">清空</button><button class="primary" id="ask"><i data-icon="search"></i>开始搜题</button></div>
       <output id="result" hidden></output>
@@ -47,6 +49,13 @@
   <article class="card history"><div class="row"><h2>最近请求</h2><small>本次运行 · 最近 10 条</small></div>
     <div id="recent"></div></article>
 </section>
+<section id="dashboard" hidden>
+  <header><div><h1>详细看板</h1><p>仅在本机内存中保留最近 20 次请求。关闭记录或重启服务后清空。</p></div>
+    <div class="row"><button id="clearLogs">清空记录</button><button data-refresh><i data-icon="refresh"></i>刷新</button></div></header>
+  <div class="card row"><div><h2 id="captureState">记录已关闭</h2><p>包含题干、模型返回的推理或摘要、实际输出和工具输入输出。不会记录原图。</p></div>
+  <button id="capture" class="primary">开启记录</button></div>
+  <div id="traces" class="column"></div>
+</section>
 <section id="bank" hidden>
   <header><div><h1>本地题库</h1><p>查看已缓存的答案，或手动录入和纠错。</p></div>
   <button id="add" class="primary">＋ 新增题目</button></header>
@@ -63,20 +72,39 @@
     <article class="card"><h2>答题与服务</h2><div class="fields">
       <label>答题策略<select name="mode"><option value="cache">缓存优先</option><option value="model">每次调用模型</option><option value="offline">仅查缓存</option></select></label>
       <label>本地端口<input name="port" required type="number" min="1" max="65535"></label>
-    </div><p id="modeHelp"></p><p id="portHelp"></p></article>
+    </div><p id="modeHelp"></p><p id="portHelp"></p>
+    <label class="check"><input name="dashboard" type="checkbox">开启详细看板记录</label>
+    <p>会在内存中临时保留题目、模型返回的内容和工具参数，关闭即清空。</p></article>
     <article class="card"><h2>模型接口</h2><div class="fields">
       <label>提供商<select id="provider"></select></label>
-      <label>模型名称<input name="model" placeholder="填写提供商给出的模型 ID"></label>
+      <label>调用协议<select name="protocol"><option value="chat">Chat Completions</option><option value="responses">OpenAI Responses</option><option value="anthropic">Anthropic Messages</option></select></label>
     </div>
+      <label>模型名称<input name="model" list="modelList" placeholder="填写提供商给出的模型 ID"></label>
+      <datalist id="modelList"></datalist>
       <label>API Base URL<input name="base" type="url" required></label>
-      <p>兼容 OpenAI Chat Completions，自动追加 /chat/completions。切换地址需重新输入密钥。</p>
+      <p id="endpointHelp"></p>
       <label>模型 API Key<input type="password" name="key" autocomplete="new-password"></label>
       <label class="check"><input type="checkbox" id="clearKey">清除已保存的模型密钥</label>
+      <label class="check"><input name="vision" type="checkbox">启用图片题</label>
+      <div id="visionSettings"><label>视觉模型 ID<input name="vision_model" placeholder="留空沿用主模型，使用同一接口和密钥"></label>
+      <p>图片将发送给该模型。保存后请重新复制 OCS 配置，并在 OCS 中开启图片题优化。每张最多 4 MiB，编码后整题不超过 12 MiB。</p></div>
+    </article>
+    <article class="card"><h2>思考与生成参数</h2>
+      <div class="fields">
+        <label>思考模式<select name="thinking"><option value="auto">模型默认</option><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
+        <label>思考强度<select name="effort"></select></label>
+        <label id="budgetField">Claude 手动思考预算<input name="budget" type="number" min="1024" placeholder="留空使用自适应思考"></label>
+        <label id="verbosityField">回答详略（GPT）<select name="verbosity"><option value="auto">模型默认</option><option value="low">精简</option><option value="medium">适中</option><option value="high">详细</option></select></label>
+      </div>
+      <label class="check" id="summaryField"><input type="checkbox" name="summary">请求提供商返回推理摘要（需模型支持）</label>
+      <p id="thinkingHelp"></p>
       <div class="fields">
         <label>Temperature<input name="temperature" type="number" min="0" max="2" step="any" placeholder="跟随模型默认"></label>
         <label>Top P<input name="top_p" type="number" min="0" max="1" step="any" placeholder="跟随模型默认"></label>
         <label>Max tokens<input name="max_tokens" type="number" min="1" max="1000000" placeholder="跟随模型默认"></label>
         <label>单题总超时（秒）<input name="timeout" type="number" min="1" max="300" required></label>
+        <label>频率惩罚<input name="frequency_penalty" type="number" min="-2" max="2" step="any" placeholder="跟随模型默认"></label>
+        <label>存在惩罚<input name="presence_penalty" type="number" min="-2" max="2" step="any" placeholder="跟随模型默认"></label>
       </div>
       <details><summary>更多模型参数与提示词</summary>
         <label>额外请求参数（JSON 对象）<textarea name="extra" rows="3"></textarea></label>
@@ -85,13 +113,18 @@
     </article>
     <article class="card"><h2>工具调用</h2>
       <p>需要模型支持工具调用。每题最多调用 4 次，开启搜索后查询词会发送给搜索提供商。</p>
-      <label>联网搜索<select name="search"><option value="off">关闭</option><option value="tavily">Tavily</option><option value="brave">Brave Search</option><option value="searxng">SearXNG</option></select></label>
+      <label>联网搜索<select name="search"><option value="off">关闭</option><option value="deepseek">DeepSeek Search</option><option value="tavily">Tavily</option><option value="brave">Brave Search</option><option value="searxng">SearXNG</option></select></label>
+      <label id="reuseField" class="check"><input type="checkbox" name="reuse_key">复用 DeepSeek 官方模型密钥（清除独立搜索密钥）</label>
       <label id="searchKey">搜索 API Key<input type="password" name="search_key" autocomplete="new-password"></label>
+      <label id="countField">搜索结果数<input name="search_count" type="number" min="1" max="10" required></label>
       <label id="searx">SearXNG 搜索地址（含 /search）<input type="url" name="searx"></label>
       <label class="check"><input name="python" type="checkbox">启用受限 Python 计算</label>
-      <p>用系统 Python 独立进程执行受限语法，仅允许 math，限制 3 秒、128 MiB。没有虚拟机级隔离，请仅在信任输入来源时开启。</p>
+      <div id="pythonSettings"><label>Python 白名单<textarea name="libraries" rows="2" placeholder="math, statistics, numpy, scipy.integrate"></textarea></label>
+      <div class="row presets"><button type="button" id="basicLibs">基础计算</button><button type="button" id="scienceLibs">科学计算</button></div>
+      <p>逗号或空格分隔，可精确到函数，如 scipy.integrate.quad。仅开放受支持的计算函数，需系统已安装对应库。常规限制 3 秒、128 MiB，启用 NumPy 或 SciPy 后为 8 秒、512 MiB。没有虚拟机级隔离。</p>
+      <details><summary>查看可用函数</summary><div id="exports"></div></details></div>
     </article>
-    <div class="row"><button type="button" id="stop" class="del">停止服务</button><button class="primary">保存设置</button></div>
+    <div class="row"><div><button type="button" id="stop" class="del">停止服务</button> <button type="button" id="restart">重启服务</button></div><button class="primary">保存设置</button></div>
   </form>
 </section>
 </main>

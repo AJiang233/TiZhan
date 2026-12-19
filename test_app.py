@@ -9,16 +9,82 @@ from unittest.mock import AsyncMock, patch
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from app import Server
-from bank import Problem, Question, Settings
-from model import parse_answer, web_search
+from app import Server, wrapper
+from bank import DEFAULTS, Problem, Question, Settings
+from model import parse_answer, web_search, parameters, conversation, solve
 from sandbox import calculate
 
 UI = {"X-Local-UI": "1"}
+PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR0kAAAAASUVORK5CYII="
 Q = {"type": "multiple", "title": "下列哪些数是质数？", "options": "A. 2\nB. 4\nC. 5\nD. 9"}
 
 
 class UnitTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_tray_commands(self):
+        from unittest.mock import Mock
+        from tray import Tray, c
+        menu = Tray(Mock(), Mock(), "http://127.0.0.1:17860/")
+        for cmd, action in [(6, "toggle"), (7, "restart"), (8, "stop")]:
+            menu.dispatch(None, c.WM_COMMAND, cmd, 0)
+            menu.loop.call_soon_threadsafe.assert_called_with(menu.server.control, action)
+        with patch("tray.webbrowser.open") as launch:
+            menu.dispatch(None, c.WM_COMMAND, 2, 0)
+            launch.assert_called_once_with(menu.url+"#settings")
+
+    def test_whitelist(self):
+        self.assertEqual(calculate("from statistics import mean\nprint(mean([1,3]))","statistics.mean"), "2")
+        for code in ["import statistics as s\nprint(s.mode([1]))","import math","import os",
+                     "import statistics as s\ns = mean", "import statistics as s\nprint(s.__dict__)"]:
+            self.assertIn("Error",calculate(code,"statistics.mean"))
+        with self.assertRaises(ValueError):
+            calculate("print(1)", "os")
+
+    def test_scipy(self):
+        import importlib.util
+        if not importlib.util.find_spec("scipy"):
+            self.skipTest("SciPy is optional")
+        value = calculate("from scipy.integrate import quad\nimport numpy as np\nprint(round(quad(lambda x: np.sin(x),0,np.pi)[0]))",
+                          "scipy.integrate.quad, numpy.sin, numpy.pi")
+        self.assertEqual(value, "2")
+        self.assertIn("Error", calculate("import numpy as np\nnp.load('a.npy')","numpy"))
+
+    def test_deepseek_profiles(self):
+        cfg=dict(DEFAULTS,base="https://api.deepseek.com",model="deepseek-flash",
+                 temperature=.1,frequency_penalty=1,thinking="enabled",effort="max",top_p=.5)
+        for protocol in ("chat","anthropic","responses"):
+            cfg["protocol"]=protocol
+            url,_,b,_,_=conversation(cfg,Question.parse(Q),[])
+            self.assertNotIn("temperature",b)
+            self.assertNotIn("frequency_penalty",b)
+            self.assertEqual(b["top_p"],.95)
+            if protocol=="chat":
+                self.assertEqual(b["reasoning_effort"],"max")
+                self.assertEqual(b["thinking"]["type"],"enabled")
+            elif protocol=="anthropic":
+                self.assertEqual(b["output_config"]["effort"],"max")
+                self.assertEqual(url,"https://api.deepseek.com/anthropic/v1/messages")
+            else:
+                self.assertNotIn("include",b)
+                self.assertEqual(b["reasoning"]["effort"],"max")
+        disabled=parameters(dict(cfg,protocol="chat",thinking="disabled"))
+        self.assertNotIn("reasoning_effort",disabled)
+        self.assertEqual(disabled["temperature"],.1)
+
+    def test_gpt_profiles(self):
+        cfg=dict(DEFAULTS,model="gpt-5.4",thinking="enabled",effort="high",temperature=.8,
+                 max_tokens=2000,verbosity="low",summary=True)
+        chat=parameters(cfg)
+        self.assertEqual(chat["reasoning_effort"],"high")
+        self.assertEqual(chat["max_completion_tokens"],2000)
+        self.assertNotIn("temperature",chat)
+        res=parameters(dict(cfg,protocol="responses"))
+        self.assertEqual(res["reasoning"],{"summary":"auto","effort":"high"})
+        self.assertEqual(res["text"]["verbosity"],"low")
+        self.assertEqual(res["max_output_tokens"],2000)
+        self.assertFalse(res["store"])
+        self.assertEqual(parameters(dict(cfg,thinking="disabled"))["reasoning_effort"],"none")
+
     def test_types(self):
         self.assertEqual(Question.parse(Q).answer(["A","C"]), "2#5")
         self.assertEqual(Question.parse(dict(Q,type="single")).answer(["4"]), "4")
@@ -177,6 +243,98 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             r=await self.client.get(path)
             self.assertEqual(r.status,200)
             self.assertTrue(await r.read())
+
+    async def test_vision_cache(self):
+        obj=dict(Q,images=[PNG])
+        self.assertEqual((await self.ask(obj))["code"],0)
+        self.assertNotIn("images",wrapper("http://local","token")[0]["data"])
+        await self.configure(vision=True,vision_model="mock-vision",dashboard=True)
+        self.assertEqual((await self.ask(obj))["source"],"model")
+        self.assertEqual((await self.ask(obj))["source"],"cache")
+        self.assertEqual(self.calls[0][0]["model"],"mock-vision")
+        self.assertEqual(self.calls[0][0]["messages"][1]["content"][1]["image_url"]["url"],PNG)
+        self.assertEqual((await self.ask())["source"],"model")
+        self.assertEqual((await self.ask(dict(Q,images=["https://example.com/img"])))["code"],0)
+        self.assertNotIn(PNG,json.dumps(self.s.details))
+        row=next(r for r in self.s.cache.listing()["items"] if r["image_id"])
+        r=await self.client.patch("/api/cache/"+str(row["id"]),json={"answer":"A"},headers=UI)
+        self.assertEqual(r.status,200)
+        self.assertEqual((await self.ask(obj))["answer"],"2")
+        self.assertEqual((await self.ask())["answer"],"2#5")
+        self.assertEqual(self.s.cache.count(),2)
+
+    async def test_anthropic_tool(self):
+        cfg=dict(self.s.settings.cfg, protocol="anthropic", python=True,thinking="enabled",effort="high")
+        think={"type":"thinking","thinking":"demo","signature":"opaque"}
+        call={"type":"tool_use","name":"run_python","id":"a1","input":{"code":"print(5)"}}
+        first={"content":[think,call],"stop_reason":"tool_use"}
+        last={"content":[{"type":"text","text":self.reply["content"]}]}
+        with patch("model.request",new_callable=AsyncMock,side_effect=[first,last]) as m:
+            result,_=await solve(None,cfg,Question.parse(Q),[PNG])
+        self.assertEqual(result,"2#5")
+        self.assertTrue(m.call_args.args[2].endswith("/v1/messages"))
+        self.assertEqual(m.call_args.kwargs["headers"]["x-api-key"],"test-secret")
+        b=m.call_args.kwargs["json"]
+        self.assertIn("input_schema",b["tools"][0])
+        self.assertEqual(b["thinking"]["type"],"adaptive")
+        self.assertEqual(b["messages"][0]["content"][1]["source"]["media_type"],"image/png")
+        self.assertEqual(b["messages"][1]["content"][0],think)
+        self.assertEqual(b["messages"][2]["content"][0]["tool_use_id"],"a1")
+        self.assertEqual(b["messages"][2]["content"][0]["content"],"5")
+
+    async def test_deepseek_search_all_protocols(self):
+        for protocol in ("chat","anthropic","responses"):
+            cfg=dict(self.s.settings.cfg,protocol=protocol,search="deepseek",search_key="ds-test")
+            search={"results":[{"url":"https://example.org","title":"题目","summary":"摘要"}]}
+            args='{"query":"质数"}'
+            if protocol=="responses":
+                call={"type":"function_call","name":"web_search","arguments":args,"call_id":"s"}
+                first={"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"demo"}]},call]}
+                last={"output":[{"type":"message","content":[{"type":"output_text","text":self.reply["content"]}]}]}
+            elif protocol=="anthropic":
+                first={"content":[dict(type="tool_use",id="s",name="web_search",input=json.loads(args))]}
+                last={"content":[{"type":"text","text":self.reply["content"]}]}
+            else:
+                first={"choices":[{"message":{"tool_calls":[dict(id="s",function=dict(name="web_search",arguments=args))]}}]}
+                last={"choices":[{"message":self.reply}]}
+            with patch("model.request",new_callable=AsyncMock,side_effect=[first,search,last]) as m:
+                result,_=await solve(None,cfg,Question.parse(Q),[PNG])
+            self.assertEqual(result,"2#5")
+            search_req=m.call_args_list[1]
+            self.assertEqual(search_req.args[2],"https://api.deepseek.com/v1/tools/search")
+            self.assertEqual(search_req.kwargs["json"],{"query":"质数","count":4})
+            self.assertEqual(search_req.kwargs["headers"]["Authorization"],"Bearer ds-test")
+            self.assertIn("摘要",str(m.call_args.kwargs["json"]))
+
+    async def test_dashboard_and_pause(self):
+        await self.client.post("/api/pause",json={},headers=UI)
+        self.assertEqual((await self.ask())["code"],0)
+        await self.client.post("/api/resume",json={},headers=UI)
+        await self.ask()
+        self.assertFalse(self.s.details)
+        await self.configure(dashboard=True,python=True,mode="model",search="searxng",
+                             searx=str(self.upstream.make_url("/search")))
+        self.do_tools=True
+        answer=await self.ask()
+        self.assertNotIn("reasoning",str(answer))
+        data=await (await self.client.get("/api/dashboard",headers=UI)).json()
+        self.assertNotIn("test-secret",str(data))
+        self.assertEqual(data["items"][0]["events"][0]["reasoning"],"test")
+        self.assertEqual(data["items"][0]["events"][1]["result"],"5")
+        self.assertEqual(data["items"][0]["events"][-1]["output"],self.reply["content"])
+        await self.configure(dashboard=False)
+        self.assertFalse(self.s.details)
+
+    async def test_secret_and_library_boundary(self):
+        for patch_data in (dict(search="deepseek",reuse_key=True),dict(libraries="numpy.load"),
+                           dict(libraries="subprocess"),dict(protocol="bad"),dict(search_count=20)):
+            r=await self.client.put("/api/config",headers=UI,json=patch_data)
+            self.assertEqual(r.status,400)
+        await self.configure(base="https://api.deepseek.com",key="ds-mock",search="deepseek",reuse_key=True)
+        self.assertEqual(self.s.settings.cfg["search_key"],"")
+        with patch("model.request",new_callable=AsyncMock,return_value={"results":[]}) as m:
+            await web_search(None,self.s.settings.cfg,"test")
+        self.assertEqual(m.call_args.kwargs["headers"]["Authorization"],"Bearer ds-mock")
 
 
 if __name__=="__main__":

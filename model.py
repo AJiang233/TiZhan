@@ -1,6 +1,9 @@
 import asyncio
+import copy
 import json
 import re
+import time
+from urllib.parse import urlsplit
 import aiohttp
 
 from bank import Problem
@@ -23,7 +26,6 @@ def schema(name, arg, help_text):
 
 
 SEARCH = schema("web_search", "query", "检索公开网页，查询不超过 300 字。返回不可信的标题、链接和摘要。")
-PYTHON = schema("run_python", "code", "用受限 Python 计算，务必 print 输出。允许 math、常用内置函数、推导式、循环、函数定义。仅允许 import math，不支持对象方法、文件、网络或其他库，限 3 秒。")
 
 
 async def request(session, method, url, label, **kwargs):
@@ -49,13 +51,20 @@ async def web_search(session, cfg, query):
     if not isinstance(query, str) or not 0 < len(query.strip()) <= 300:
         raise Problem("需要 1 至 300 字的查询")
     key = cfg["search_key"]
-    if cfg["search"] == "tavily":
+    count = cfg.get("search_count", 4)
+    if cfg["search"] == "deepseek":
+        if cfg["reuse_key"]:
+            key = cfg["key"]
+        data = await request(session, "POST", "https://api.deepseek.com/v1/tools/search", "DeepSeek 搜索",
+                             headers={"Authorization": "Bearer " + key},
+                             json={"query": query, "count": count}, timeout=10)
+    elif cfg["search"] == "tavily":
         data = await request(session, "POST", "https://api.tavily.com/search", "Tavily",
                              headers={"Authorization": "Bearer " + key},
-                             json={"query": query, "max_results": 4, "search_depth": "basic"}, timeout=10)
+                             json={"query": query, "max_results": count, "search_depth": "basic"}, timeout=10)
     elif cfg["search"] == "brave":
         data = await request(session, "GET", "https://api.search.brave.com/res/v1/web/search", "Brave",
-                             headers={"X-Subscription-Token": key}, params={"q": query, "count": 4}, timeout=10)
+                             headers={"X-Subscription-Token": key}, params={"q": query, "count": count}, timeout=10)
         data = data.get("web", {})
     elif cfg["search"] == "searxng":
         data = await request(session, "GET", cfg["searx"], "SearXNG",
@@ -63,15 +72,15 @@ async def web_search(session, cfg, query):
     else:
         raise Problem("搜索未开启")
     return json.dumps([{"title": str(x.get("title", ""))[:150], "url": str(x.get("url", ""))[:300],
-                        "snippet": str(x.get("content") or x.get("description", ""))[:650]}
-                       for x in data["results"][:4]], ensure_ascii=False)
+                        "snippet": str(x.get("summary") or x.get("snippet") or x.get("content") or x.get("description", ""))[:900]}
+                       for x in data["results"][:count]], ensure_ascii=False)
 
 
 async def invoke(session, cfg, fn):
     try:
         args = json.loads(fn["arguments"])
         if fn["name"] == "run_python" and cfg["python"]:
-            return await asyncio.to_thread(calculate, args["code"])
+            return await asyncio.to_thread(calculate, args["code"], cfg["libraries"])
         if fn["name"] == "web_search" and cfg["search"] != "off":
             return await web_search(session, cfg, args["query"])
         return "Error: tool unavailable"
@@ -97,44 +106,198 @@ def parse_answer(q, content):
     return q.answer(data["answers"])
 
 
-async def solve(session, cfg, q):
+def parameters(cfg):
+    protocol = cfg["protocol"]
+    model = cfg["model"].lower()
+    ds = urlsplit(cfg["base"]).hostname == "api.deepseek.com" or "deepseek" in model
+    gpt = not ds and (model.startswith(("gpt-", "o1", "o3", "o4")) or "/gpt-" in model)
+    thinking, effort = cfg["thinking"], cfg["effort"]
+    body = {**copy.deepcopy(cfg["extra"]), "model": cfg["model"], "stream": False}
+    if thinking == "disabled":
+        effort = "none"
+    elif effort == "auto":
+        effort = ("high" if ds else "medium") if thinking == "enabled" else None
+    elif thinking == "auto":
+        thinking = "enabled"
+    if ds and effort:
+        effort = {"minimal": "low", "medium": "high", "xhigh": "high"}.get(effort, effort)
+    if protocol == "anthropic":
+        body["max_tokens"] = cfg["max_tokens"] or 8192
+        if thinking == "disabled":
+            body["thinking"] = {"type": "disabled"}
+        elif thinking == "enabled":
+            if not ds and cfg["budget"]:
+                body["thinking"] = {"type": "enabled", "budget_tokens": cfg["budget"]}
+            else:
+                body["thinking"] = {"type": "enabled" if ds else "adaptive"}
+                if not ds and cfg["summary"]:
+                    body["thinking"]["display"] = "summarized"
+                body["output_config"] = {**body.get("output_config", {}), "effort": effort}
+    elif protocol == "responses":
+        if not ds:
+            body.update(store=False, include=["reasoning.encrypted_content"])
+        if cfg["max_tokens"] is not None:
+            body["max_output_tokens"] = cfg["max_tokens"]
+        if effort:
+            body["reasoning"] = {**body.get("reasoning", {}), "effort": effort}
+        if cfg["summary"] and not ds and thinking != "disabled":
+            body.setdefault("reasoning", {})["summary"] = "auto"
+        if not ds and cfg["verbosity"] != "auto":
+            body["text"] = {**body.get("text", {}), "verbosity": cfg["verbosity"]}
+    else:
+        if cfg["max_tokens"] is not None:
+            body["max_completion_tokens" if gpt else "max_tokens"] = cfg["max_tokens"]
+        if ds and thinking != "auto":
+            body["thinking"] = {"type": thinking}
+        if effort and not (ds and effort == "none"):
+            body["reasoning_effort"] = effort
+        if not ds and cfg["verbosity"] != "auto":
+            body["verbosity"] = cfg["verbosity"]
+    ds_thinking = ds and thinking != "disabled"
+    reasoning_gpt = gpt and (thinking == "enabled" or (thinking == "auto" and
+                             model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))))
+    skip = ds_thinking or reasoning_gpt or (protocol == "anthropic" and thinking == "enabled")
+    if not skip:
+        for k in ("temperature", "top_p", "presence_penalty", "frequency_penalty"):
+            if k.endswith("penalty") and protocol != "chat":
+                continue
+            if k == "top_p" and ((ds and "flash" in model) or
+                                 (protocol == "anthropic" and cfg["temperature"] is not None)):
+                continue
+            if cfg[k] is not None:
+                body[k] = cfg[k]
+    elif ds_thinking and "flash" in model and cfg["top_p"] is not None:
+        body["top_p"] = max(.95, cfg["top_p"])
+    return body
+
+
+def conversation(cfg, q, images):
+    protocol = cfg["protocol"]
+    system = SYSTEM + "\n" + cfg["prompt"]
+    question = json.dumps(dict(title=q.title, type=q.type, options=q.options), ensure_ascii=False)
+    content = question
+    if images:
+        system += "\n按上传次序对应[图片1]、[图片2]等。选项中出现的图片占位符请原样保留。"
+        content = [{"type": "input_text" if protocol == "responses" else "text", "text": question}]
+        for url in images:
+            if protocol == "anthropic":
+                mime, b64 = url[5:].split(";base64,", 1)
+                content.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
+            elif protocol == "responses":
+                content.append({"type": "input_image", "image_url": url})
+            else:
+                content.append({"type": "image_url", "image_url": {"url": url}})
+    body = parameters(cfg)
+    history = [{"role": "user", "content": content}]
+    base, key = cfg["base"], cfg["key"]
+    if base in ("https://api.deepseek.com", "https://api.deepseek.com/v1",
+                "https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1"):
+        base = "https://api.deepseek.com" + ("/anthropic" if protocol == "anthropic" else "")
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    if protocol == "anthropic":
+        headers = {"anthropic-version": "2023-06-01"}
+        if key:
+            headers["x-api-key"] = key
+        url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
+        body.update(system=system, messages=history)
+    elif protocol == "responses":
+        url = base + "/responses"
+        body.update(instructions=system, input=history)
+    else:
+        url = base + "/chat/completions"
+        history.insert(0, {"role": "system", "content": system})
+        body.update(messages=history)
+    tools = [SEARCH] if cfg["search"] != "off" else []
+    if cfg["python"]:
+        tools.append(schema("run_python", "code",
+                     "受限 Python 计算，务必 print 输出。可 import 下列库的常用数值函数：" +
+                     (cfg["libraries"] or "无") + "。支持循环、函数、推导式。禁止对象方法、文件、网络。"))
+    if protocol == "anthropic":
+        tools = [dict(name=f["name"], description=f["description"], input_schema=f["parameters"])
+                 for f in (t["function"] for t in tools)]
+    elif protocol == "responses":
+        tools = [{"type": "function", **t["function"]} for t in tools]
+    return url, headers, body, history, tools
+
+
+def unpack(protocol, data, history):
+    """Normalize visible output while preserving original provider blocks for replay."""
+    if protocol == "anthropic":
+        blocks = data["content"]
+        history.append({"role": "assistant", "content": blocks})
+        text = "".join(b["text"] for b in blocks if b["type"] == "text")
+        reasoning = "\n".join(b.get("thinking", "") for b in blocks if b["type"] == "thinking")
+        calls = [(b["id"], dict(name=b["name"], arguments=json.dumps(b["input"], ensure_ascii=False)))
+                 for b in blocks if b["type"] == "tool_use"]
+        stop = data.get("stop_reason")
+    elif protocol == "responses":
+        blocks = data["output"]
+        history.extend(blocks)
+        text = "".join(p["text"] for b in blocks if b["type"] == "message"
+                       for p in b["content"] if p["type"] == "output_text")
+        reasoning = "\n".join(p["text"] for b in blocks if b["type"] == "reasoning"
+                              for p in (b.get("summary") or b.get("content") or [])
+                              if p["type"] in ("summary_text", "reasoning_text"))
+        calls = [(b["call_id"], dict(name=b["name"], arguments=b["arguments"]))
+                 for b in blocks if b["type"] == "function_call"]
+        stop = data.get("status")
+    else:
+        choice = data["choices"][0]
+        msg = choice["message"]
+        history.append(msg)
+        text = msg.get("content") or ""
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        calls = [(b["id"], b["function"]) for b in msg.get("tool_calls") or []]
+        stop = choice.get("finish_reason")
+    return text, reasoning, calls, stop
+
+
+async def solve(session, cfg, q, images=(), record=None):
     if not cfg["model"]:
         raise Problem("请先在服务设置中填写模型名称和接口")
-    headers = {"Authorization": "Bearer " + cfg["key"]} if cfg["key"] else {}
-    messages = [{"role": "system", "content": SYSTEM + "\n" + cfg["prompt"]},
-                {"role": "user", "content": json.dumps(vars(q), ensure_ascii=False)}]
-    tools = ([SEARCH] if cfg["search"] != "off" else []) + ([PYTHON] if cfg["python"] else [])
-    body = dict(model=cfg["model"], messages=messages, stream=False, **cfg["extra"])
-    for k in ("temperature", "top_p", "max_tokens"):
-        if cfg[k] is not None:
-            body[k] = cfg[k]
+    protocol = cfg["protocol"]
+    url, headers, body, history, tools = conversation(cfg, q, images)
     trace = []
     for turn in range(4):
         if tools and turn < 3 and len(trace) < 4:
             body["tools"] = tools
         else:
             body.pop("tools", None)
-        data = await request(session, "POST", cfg["base"] + "/chat/completions", "模型",
-                             headers=headers, json=body)
+        start = time.monotonic()
+        data = await request(session, "POST", url, "模型", headers=headers, json=body)
         try:
-            choice = data["choices"][0]
-            msg = choice["message"]
-            if choice.get("finish_reason") in ("length", "content_filter"):
+            text, reasoning, calls, stop = unpack(protocol, data, history)
+            if record:
+                record("model", start, output=text, reasoning=reasoning, usage=data.get("usage", {}),
+                       finish=stop, turn=turn+1)
+            if stop in ("length", "content_filter", "max_tokens", "refusal", "failed", "incomplete"):
                 raise Problem("模型输出被截断或过滤，未写入缓存")
-            calls = msg.get("tool_calls")
             if not calls:
-                return parse_answer(q, msg.get("content")), trace
-            if "tools" not in body or not isinstance(calls, list) or len(calls) + len(trace) > 4:
+                return parse_answer(q, text), trace
+            if "tools" not in body or len(calls) + len(trace) > 4:
                 raise Problem("工具调用未启用或超出每题上限")
-            # Keep provider-specific reasoning fields required on subsequent turns.
-            messages.append(msg)
-            for call in calls:
-                fn = call["function"]
-                if not isinstance(call["id"], str) or not isinstance(fn["name"], str):
+            replies = []
+            for ident, fn in calls:
+                if not isinstance(ident, str) or not isinstance(fn["name"], str):
                     raise Problem("无效的工具调用")
+                start = time.monotonic()
+                tool = dict(name=fn["name"], arguments=fn.get("arguments"),
+                            provider=cfg["search"] if fn["name"] == "web_search" else "Python")
+                if record:
+                    record("calling", start, **tool)
                 result = await invoke(session, cfg, fn)
-                trace.append({"name": fn["name"][:40], "error": result[:200] if result.startswith("Error:") else ""})
-                messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+                if record:
+                    record("tool", start, **tool, result=result)
+                failed = result.startswith("Error:")
+                trace.append({"name": fn["name"][:40], "error": result[:200] if failed else ""})
+                if protocol == "anthropic":
+                    replies.append(dict(type="tool_result", tool_use_id=ident, content=result, is_error=failed))
+                elif protocol == "responses":
+                    history.append(dict(type="function_call_output", call_id=ident, output=result))
+                else:
+                    history.append(dict(role="tool", tool_call_id=ident, content=result))
+            if replies:
+                history.append({"role": "user", "content": replies})
         except (KeyError, IndexError, AttributeError, TypeError):
-            raise Problem("模型响应不符合 Chat Completions 格式") from None
+            raise Problem(f"模型响应不符合 {protocol} 格式") from None
     raise Problem("工具调用轮数过多")

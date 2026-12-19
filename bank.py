@@ -1,5 +1,6 @@
 """Persistent local settings, question normalization and SQLite cache."""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from libraries import expand
+
 
 class Problem(Exception):
     """Safe to show to the user."""
@@ -17,7 +20,11 @@ class Problem(Exception):
 DEFAULTS = dict(port=17860, mode="cache", base="https://api.openai.com/v1",
                 model="", key="", temperature=None, top_p=None, max_tokens=None,
                 extra={}, prompt="", timeout=50, python=False, search="off",
-                search_key="", searx="http://127.0.0.1:8080/search")
+                search_key="", searx="http://127.0.0.1:8080/search",
+                protocol="chat", thinking="auto", effort="auto", verbosity="auto",
+                frequency_penalty=None, presence_penalty=None, budget=None,
+                vision=False, vision_model="", dashboard=False, libraries="math",
+                search_count=4, reuse_key=False, summary=False)
 SECRET = ("key", "search_key", "token")
 
 
@@ -41,18 +48,31 @@ def validate(cfg):
         if cfg[k] and not re.fullmatch(r"[!-~]+", cfg[k]):
             raise Problem("密钥含有无效字符")
     for k, low, high in (("port", 1, 65535), ("timeout", 1, 300), ("temperature", 0, 2),
-                         ("top_p", 0, 1), ("max_tokens", 1, 1000000)):
+                         ("top_p", 0, 1), ("max_tokens", 1, 1000000), ("budget", 1024, 999999),
+                         ("search_count", 1, 10), ("frequency_penalty", -2, 2), ("presence_penalty", -2, 2)):
         n = cfg[k]
         if n is None and DEFAULTS[k] is None:
             continue
-        types = (int, float) if k in ("temperature", "top_p") else (int,)
+        types = (int, float) if k in ("temperature", "top_p") or k.endswith("_penalty") else (int,)
         if type(n) not in types or not low <= n <= high:
             raise Problem(f"{k} 应在 {low} 至 {high} 之间")
-    if cfg["mode"] not in ("cache", "model", "offline") or type(cfg["python"]) != bool:
+    if cfg["mode"] not in ("cache", "model", "offline") or any(
+            type(cfg[k]) is not bool for k, v in DEFAULTS.items() if type(v) is bool):
         raise Problem("无效的答题或工具设置")
-    if cfg["search"] not in ("off", "tavily", "searxng", "brave"):
+    if cfg["protocol"] not in ("chat", "anthropic", "responses"):
+        raise Problem("未知模型协议")
+    if cfg["thinking"] not in ("auto", "enabled", "disabled") or cfg["effort"] not in (
+            "auto", "minimal", "low", "medium", "high", "xhigh", "max") or cfg["verbosity"] not in (
+            "auto", "low", "medium", "high"):
+        raise Problem("无效的思考模式、强度或输出详略")
+    try:
+        expand(cfg["libraries"])
+    except ValueError as e:
+        raise Problem(str(e)) from None
+    if cfg["search"] not in ("off", "tavily", "searxng", "brave", "deepseek"):
         raise Problem("未知的搜索提供商")
-    if cfg["search"] in ("tavily", "brave") and not cfg["search_key"]:
+    if cfg["search"] in ("tavily", "brave", "deepseek") and not (cfg["search_key"] or
+            (cfg["search"] == "deepseek" and cfg["reuse_key"] and cfg["key"])):
         raise Problem("请填写搜索服务的 API Key")
     for k in ("base", "searx"):
         try:
@@ -63,12 +83,22 @@ def validate(cfg):
                 raise ValueError
         except ValueError:
             raise Problem("地址须为 HTTPS 或本机 HTTP，不能附带凭据、查询参数或片段")
-    cfg["base"] = cfg["base"].rstrip("/").removesuffix("/chat/completions")
+    cfg["base"] = cfg["base"].rstrip("/").removesuffix("/chat/completions").removesuffix("/messages").removesuffix("/responses")
+    if cfg["reuse_key"] and (cfg["search"] != "deepseek" or
+            urlsplit(cfg["base"]).netloc != "api.deepseek.com" or not cfg["key"]):
+        raise Problem("仅使用 DeepSeek 官方模型接口时可复用密钥")
+    if cfg["protocol"] == "anthropic" and cfg["budget"] and cfg["thinking"] == "enabled":
+        if cfg["budget"] >= (cfg["max_tokens"] or 8192):
+            raise Problem("手动思考预算必须小于输出上限（默认 8192）")
     extra = cfg["extra"]
     reserved = {"model", "messages", "stream", "tools", "tool_choice", "functions",
-                "function_call", "n", "temperature", "top_p", "max_tokens"}
+                "function_call", "n", "temperature", "top_p", "max_tokens",
+                "input", "system", "instructions", "previous_response_id", "store", "include"}
     if not isinstance(extra, dict) or reserved.intersection(extra) or len(json.dumps(extra)) > 8192:
         raise Problem("额外参数应为 JSON 对象，不能覆盖模型、消息、工具或已有参数")
+    for field in ("reasoning", "output_config", "text"):
+        if field in extra and not isinstance(extra[field], dict):
+            raise Problem(f"额外参数 {field} 需要 JSON 对象")
     return cfg
 
 
@@ -94,7 +124,9 @@ class Settings:
             cfg["key"] = ""
         if cfg["search"] != self.cfg["search"] and "search_key" not in patch:
             cfg["search_key"] = ""
-            validate(cfg)
+        if cfg["reuse_key"]:
+            cfg["search_key"] = ""
+        validate(cfg)
         saved = {**cfg, **{k: secure(cfg[k]) for k in SECRET}}
         tmp = self.path.with_suffix(".tmp")
         with open(tmp, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as f:
@@ -118,10 +150,11 @@ class Question:
     title: str
     type: str
     options: tuple
+    image_id: str = ""
 
     @classmethod
-    def parse(cls, fields):
-        title = clean(fields.get("title", ""))
+    def parse(cls, fields, images=()):
+        title = clean(fields.get("title", "")) or ("请根据图片作答" if images else "")
         kind = clean(fields.get("type") or "unknown").lower()
         if not title or len(title) > 12000 or len(kind) > 40:
             raise Problem("请输入题目，题目上限 12000 字")
@@ -137,12 +170,17 @@ class Question:
         parts = [re.match(r"^([A-Z])[.．、:：)）]\s*(.+)$", x, re.I | re.S) for x in opts]
         if len(opts) > 1 and all(m and m[1].upper() == chr(65+i) for i, m in enumerate(parts)):
             opts = [m[2] for m in parts]
-        return cls(title, kind, tuple(opts))
+        digest = hashlib.sha256()
+        for image in images:
+            digest.update(image.encode("ascii"))
+            digest.update(b"\x00")
+        return cls(title, kind, tuple(opts), digest.hexdigest() if images else "")
 
     @property
     def key(self):
         # Order matters for questions such as "both A and B".
-        return json.dumps([self.type, self.title, self.options], ensure_ascii=False)
+        return json.dumps([self.type, self.title, self.options] + ([self.image_id] if self.image_id else []),
+                          ensure_ascii=False)
 
     def answer(self, values):
         if isinstance(values, str):
@@ -207,6 +245,16 @@ class Cache:
         with closing(self.connect()) as db:
             db.execute("DELETE FROM answers WHERE id=?", (ident,))
 
+    def correct(self, ident, answer):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT question FROM answers WHERE id=?", (ident,)).fetchone()
+            if not row:
+                raise Problem("此题已删除")
+            kind, title, opts, *rest = json.loads(row[0])
+            q = Question(title, kind, tuple(opts), *rest)
+            db.execute("UPDATE answers SET answer=?, source='手动', updated=datetime('now','localtime') WHERE id=?",
+                       (q.answer(answer), ident))
+
     def count(self):
         with closing(self.connect()) as db:
             return db.execute("SELECT count(*) FROM answers").fetchone()[0]
@@ -216,7 +264,7 @@ class Cache:
         args = (term, term) if term else ()
         with closing(self.connect()) as db:
             count = db.execute("SELECT count(*) FROM answers"+where, args).fetchone()[0]
-            rows = db.execute("SELECT id,title,type,options,answer,source,hits,updated FROM answers"
+            rows = db.execute("SELECT id,title,type,options,answer,source,hits,updated,substr(json_extract(question,'$[3]'),1,10) AS image_id FROM answers"
                               +where+" ORDER BY updated DESC, id DESC LIMIT 15 OFFSET ?",
                               (*args, (page-1)*15))
             return {"total": count, "items": [dict(row) for row in rows]}
