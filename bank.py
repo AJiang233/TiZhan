@@ -24,7 +24,7 @@ DEFAULTS = dict(port=17860, mode="cache", base="https://api.openai.com/v1",
                 protocol="chat", thinking="auto", effort="auto", verbosity="auto",
                 frequency_penalty=None, presence_penalty=None, budget=None,
                 vision=False, vision_model="", dashboard=False, libraries="math",
-                search_count=4, reuse_key=False, summary=False,
+                search_count=4, search_limit=8, python_limit=4, reuse_key=False, summary=False,
                 shuffle=True, review=False, review_model="")
 SECRET = ("key", "search_key", "token")
 
@@ -50,7 +50,8 @@ def validate(cfg):
             raise Problem("密钥含有无效字符")
     for k, low, high in (("port", 1, 65535), ("timeout", 1, 300), ("temperature", 0, 2),
                          ("top_p", 0, 1), ("max_tokens", 1, 1000000), ("budget", 1024, 999999),
-                         ("search_count", 1, 10), ("frequency_penalty", -2, 2), ("presence_penalty", -2, 2)):
+                         ("search_count", 1, 10), ("search_limit", 0, 32), ("python_limit", 0, 32),
+                         ("frequency_penalty", -2, 2), ("presence_penalty", -2, 2)):
         n = cfg[k]
         if n is None and DEFAULTS[k] is None:
             continue
@@ -72,7 +73,7 @@ def validate(cfg):
         raise Problem(str(e)) from None
     if cfg["search"] not in ("off", "tavily", "searxng", "brave", "deepseek"):
         raise Problem("未知的搜索提供商")
-    if cfg["search"] in ("tavily", "brave", "deepseek") and not (cfg["search_key"] or
+    if cfg["search_limit"] and cfg["search"] in ("tavily", "brave", "deepseek") and not (cfg["search_key"] or
             (cfg["search"] == "deepseek" and cfg["reuse_key"] and cfg["key"])):
         raise Problem("请填写搜索服务的 API Key")
     for k in ("base", "searx"):

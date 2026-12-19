@@ -518,6 +518,88 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["messages"][3]["content"],"5")
         self.assertIn("数学",data["messages"][4]["content"])
 
+    async def test_tool_limit_settings(self):
+        self.assertEqual(self.s.settings.cfg["search_limit"],8)
+        self.assertEqual(self.s.settings.cfg["python_limit"],4)
+        await self.configure(search_limit=32,python_limit=0,search_count=3)
+        cfg=Settings(self.s.settings.path).cfg
+        self.assertEqual((cfg["search_limit"],cfg["python_limit"],cfg["search_count"]),(32,0,3))
+        for key in ("search_limit","python_limit"):
+            for bad in (-1,33,1.5,False,"3",None):
+                r=await self.client.put("/api/config",headers=UI,json={key:bad})
+                self.assertEqual(r.status,400)
+        for cfg,draft in ((dict(cfg,python=True,search="deepseek",search_limit=0),None),
+                          (dict(cfg,python=True,search="deepseek",python_limit=3),"2#5"),
+                          (dict(cfg,python=False,search="off",python_limit=3),None)):
+            _,_,body,_,tools=conversation(cfg,Question.parse(Q),[],draft)
+            self.assertEqual(tools,[])
+            self.assertIn("web_search 最多 0 次",body["messages"][0]["content"])
+            self.assertIn("run_python 最多 0 次",body["messages"][0]["content"])
+
+    async def test_many_search_rounds_and_independent_python(self):
+        await self.configure(mode="model",protocol="responses",search="deepseek",search_key="test",
+                             search_limit=7,python=True,python_limit=1,dashboard=True)
+        def batch(*names):
+            return {"output":[dict(type="function_call",name=name,arguments="{}",call_id=f"id{i}")
+                              for i,name in enumerate(names)]}
+        search="web_search"
+        turns=[batch(search,search,search),batch(search,search),batch(search),batch(search),
+               batch("run_python"),{"output":[{"type":"message","content":[
+                   {"type":"output_text","text":self.reply["content"]}]}]}]
+        with patch("model.request",new_callable=AsyncMock,side_effect=turns) as requests, \
+             patch("model.invoke",new_callable=AsyncMock,return_value="ok") as invoke:
+            result=await self.ask()
+        self.assertEqual(result["answer"],"2#5")
+        self.assertEqual(invoke.await_count,8)
+        bodies=[c.kwargs["json"] for c in requests.call_args_list]
+        self.assertEqual(len(bodies),6)
+        for body,left in zip(bodies,[7,4,2,1,0,0]):
+            self.assertIn("web_search 最多 7 次",body["instructions"])
+            self.assertIn("run_python 最多 1 次",body["instructions"])
+            self.assertIn(f"联网搜索 {left} 次",body["instructions"])
+        self.assertEqual([t["name"] for t in bodies[4]["tools"]],["run_python"])
+        self.assertNotIn("tools",bodies[-1])
+        self.assertIn("直接输出最终 JSON",bodies[-1]["instructions"])
+        self.assertEqual(self.s.ledger.report(1,1)["totals"]["search_fee"],7*500_000)
+        events=self.s.details[0]["events"]
+        self.assertEqual([e["left"] for e in events if e["kind"]=="tool"],list("65432100"))
+
+    async def test_mixed_batch_overflow_and_failure(self):
+        await self.configure(mode="model",search="deepseek",search_key="test",python=True,
+                             search_limit=1,python_limit=2,dashboard=True)
+        def call(ident,name):
+            return dict(id=ident,function=dict(name=name,arguments="{}"))
+        first={"choices":[{"message":{"tool_calls":[call("a","web_search"),call("b","web_search"),
+                                                       call("c","run_python")]}}]}
+        last={"choices":[{"message":self.reply}]}
+        with patch("model.request",new_callable=AsyncMock,side_effect=[first,last]) as requests, \
+             patch("model.invoke",new_callable=AsyncMock,side_effect=["Error: failed","5"]) as invoke:
+            result=await self.ask()
+        self.assertEqual(invoke.await_count,2)
+        self.assertEqual([t["name"] for t in result["tools"]],["web_search","run_python"])
+        body=requests.call_args.kwargs["json"]
+        self.assertEqual([m["tool_call_id"] for m in body["messages"][-3:]],["a","b","c"])
+        self.assertIn("未执行",body["messages"][-2]["content"])
+        self.assertIn("联网搜索 0 次，Python 计算 1 次",body["messages"][0]["content"])
+        self.assertEqual(self.s.ledger.report(1,1)["totals"]["search_fee"],0)
+        self.assertEqual(sum(e["kind"]=="blocked" for e in self.s.details[0]["events"]),1)
+
+    async def test_anthropic_limits_and_stalled_requests(self):
+        cfg=dict(self.s.settings.cfg,protocol="anthropic",python=True,python_limit=1,
+                 search="searxng",search_limit=2)
+        turns=[{"content":[dict(type="tool_use",name="run_python",id=str(i),input={})]} for i in range(3)]
+        turns.append({"content":[dict(type="text",text=self.reply["content"])]})
+        with patch("model.request",new_callable=AsyncMock,side_effect=turns) as requests, \
+             patch("model.invoke",new_callable=AsyncMock,return_value="ok") as invoke:
+            result,trace=await solve(None,cfg,Question.parse(Q))
+        self.assertEqual((result,len(trace),invoke.await_count),("2#5",1,1))
+        second=requests.call_args_list[1].kwargs["json"]
+        self.assertIn("联网搜索 2 次，Python 计算 0 次",second["system"])
+        self.assertEqual([t["name"] for t in second["tools"]],["web_search"])
+        final=requests.call_args.kwargs["json"]
+        self.assertNotIn("tools",final)
+        self.assertTrue(final["messages"][-1]["content"][0]["is_error"])
+
     async def test_failed_model(self):
         self.reply={"content":"no JSON"}
         self.assertEqual((await self.ask())["code"],0)

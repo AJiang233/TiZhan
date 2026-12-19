@@ -117,7 +117,19 @@ python app.py --port 17861 --no-tray
 
 ## 搜索与 Python
 
-三种协议均支持两类工具。由模型决定何时调用，每题最多 3 轮、共 4 次，最多并行 4 个模型任务。工具结果会发送给模型。云端模型会收到所请求的题目、选项和启用的图片。搜索服务会收到模型生成的查询词，可能包含题目内容。外部服务可能计费。
+在「服务设置 → 工具调用」设置每道题的独立次数上限。修改后点击「保存设置」，下一道题生效。三个协议都支持，所有模型配置共用这组设置。
+
+| 设置 | 默认值 | 范围 | 用途 |
+| --- | ---: | ---: | --- |
+| 每题最多搜索次数 | 8 | 0–32 | 每执行一次 `web_search` 占一次 |
+| 每题最多 Python 计算次数 | 4 | 0–32 | 每执行一次 `run_python` 占一次 |
+| 每次搜索返回的结果条数 | 4 | 1–10 | 控制单次返回条数，不改变调用次数 |
+
+先选择联网搜索服务或启用 Python。工具关闭或对应上限为 0 时，模型无法调用该工具。初答的系统提示词包含本题上限和本轮剩余次数。模型按需调用，不必用完。每题重新计数，复核始终不使用工具。
+
+同一轮请求多次搜索也逐次计数，执行失败或搜索无结果仍消耗一次机会。超出额度的调用会被单独拦截并告知模型，不执行也不计搜索费。例如搜索还剩 1 次时，同一轮请求 3 次搜索和 1 次计算，系统会执行第 1 次搜索及额度内的计算。次数耗尽后会要求模型根据已有信息作答。如果模型连续两轮只请求不可用的工具，也会改为要求直接作答。详细看板可查看每轮剩余次数和拦截情况。
+
+模型调用不再受固定的 3 轮限制。所有调用仍共享单题总超时（默认 50 秒），最多并行处理 4 个模型任务。连续多轮可能增加耗时和费用，请同时留意 OCS 等待时间。工具结果会发送给模型。云端模型会收到所请求的题目、选项和启用的图片。搜索服务会收到模型生成的查询词，可能包含题目内容。
 
 - [DeepSeek Search](https://api-docs.deepseek.com/guides/search/) 使用独立的 `POST /v1/tools/search`，可以搭配任何支持工具的模型。默认使用单独的搜索密钥，仅 DeepSeek 官方地址可勾选复用模型密钥。另支持 [Tavily](https://docs.tavily.com/documentation/api-reference/endpoint/search)、[Brave Search](https://api-dashboard.search.brave.com/app/documentation/web-search/get-started) 和启用了 JSON 的 [SearXNG](https://docs.searxng.org/dev/search_api.html)。切换搜索服务或关闭搜索会清除旧搜索密钥。
 - Python 仅在调用时创建系统 Python 子进程。默认只开放 math，设置页可查看完整函数清单。白名单按逗号或空格分隔，支持模块、子模块或函数，例如 `math, statistics.mean, numpy.linalg, scipy.integrate.quad`。只允许 [libraries.py](libraries.py) 列出的数值功能，不直接暴露模块对象。NumPy、SciPy 为可选依赖，需要时在同一 Python 环境执行 `python -m pip install numpy scipy`。

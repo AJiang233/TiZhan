@@ -85,8 +85,9 @@ function overview(data){
   $("#shuffleStatus").textContent=settings.mode==="model"?"不查缓存":settings.shuffle?"已启用":"关闭";
   $("#reviewStatus").textContent=settings.mode==="offline"?"仅查缓存":settings.review?(settings.profiles[settings.review_profile]?.model||settings.review_model||"沿用初答模型"):"关闭";
   $("#model").textContent=settings.model||"尚未设置";
-  $("#search").textContent={off:"关闭",deepseek:"DeepSeek",searxng:"SearXNG",brave:"Brave",tavily:"Tavily"}[settings.search];
-  $("#python").textContent=settings.python?"已启用":"关闭";
+  const searchName={deepseek:"DeepSeek",searxng:"SearXNG",brave:"Brave",tavily:"Tavily"}[settings.search];
+  $("#search").textContent=searchName&&settings.search_limit?searchName+" · 每题 "+settings.search_limit+" 次":"关闭";
+  $("#python").textContent=settings.python&&settings.python_limit?"每题 "+settings.python_limit+" 次":"关闭";
   const history=$("#recent");
   history.replaceChildren();
   if(!data.recent.length) history.append(node("p","暂无请求，试答或接入 OCS 后将在这里显示。","empty"));
@@ -136,6 +137,9 @@ function refreshPickers(active=conf.active_profile.value,review=conf.review_prof
 }
 function showOptions(){
   const s=conf.search.value;
+  const searches=s==="off"?0:conf.search_limit.valueAsNumber||0;
+  const runs=conf.python.checked?conf.python_limit.valueAsNumber||0:0;
+  $("#toolAllowance").textContent="按当前开关，每题可搜索 "+searches+" 次、计算 "+runs+" 次。复核不使用工具。";
   const official=dsOfficial(conf.base.value);
   const activeBase=conf.active_profile.value===editing?conf.base.value:drafts[conf.active_profile.value]?.base;
   const deep=official||/deepseek/i.test(conf.model.value);
@@ -343,7 +347,7 @@ conf.base.oninput=()=>{
 };
 conf.search.onchange=()=>{conf.search_key.value="";showOptions();};
 conf.mode.onchange=conf.port.oninput=showOptions;
-for(const k of ["python","vision","vision_model","review","thinking","reuse_key","budget"])conf[k].oninput=showOptions;
+for(const k of ["python","search_limit","python_limit","vision","vision_model","review","thinking","reuse_key","budget"])conf[k].oninput=showOptions;
 conf.model.oninput=()=>{syncTitle();showOptions();$("#providerStatus").textContent="";};
 $("#basicLibs").onclick=()=>conf.libraries.value="math, cmath, statistics, decimal, fractions, itertools";
 $("#scienceLibs").onclick=()=>conf.libraries.value="math, statistics, numpy, scipy";
@@ -362,7 +366,7 @@ $("#settingsForm").onsubmit=async e=>{
     const data=Object.fromEntries(new FormData(e.target));
     for(const k of profileFields)delete data[k];
     data.profiles=drafts;
-    for(const k of ["port","timeout","search_count"])data[k]=Number(data[k]);
+    for(const k of ["port","timeout","search_count","search_limit","python_limit"])data[k]=Number(data[k]);
     for(const k of ["python","vision","review","shuffle","dashboard","reuse_key"])data[k]=conf[k].checked;
     if(!data.search_key||$("#searchKey").hidden)delete data.search_key;
     const changeImages=data.vision!==settings.vision;
@@ -529,13 +533,17 @@ function traceCard(item){
     if(e.kind==="model"||e.kind==="review"){
       const phase=e.kind==="review"?"二次复核":"初答 · 第 "+e.turn+" 轮";
       line.append(node("b",phase+" · "+e.model+(e.protocol?" · "+e.protocol:"")+" · "+e.ms+" ms"));
+      if(e.budget&&e.kind==="model")line.append(node("p",e.budget));
       if(e.reasoning)line.append(block("提供商返回的思考内容或摘要",e.reasoning));
       else line.append(node("p","本轮没有单独返回推理内容。"));
       if(e.output)line.append(block("模型原始输出",e.output,true));
       if(e.usage!=="{}")line.append(block("用量与结束状态",e.usage+"\n"+e.finish));
+    }else if(e.kind==="blocked"){
+      line.append(node("b",e.name+" · 未执行"),node("p",e.result));
     }else{
       const duration=e.kind==="calling"?(item.error?"未完成":"调用中"):e.ms+" ms";
-      line.append(node("b",e.name+" · "+e.provider+" · "+duration),block("调用参数",e.arguments));
+      const left=e.left===undefined?"":" · 剩余 "+e.left+" 次";
+      line.append(node("b",e.name+" · "+e.provider+" · "+duration+left),block("调用参数",e.arguments));
       if(e.kind==="tool")line.append(block("工具返回",e.result));
     }
     card.append(line);

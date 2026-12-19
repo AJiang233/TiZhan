@@ -276,9 +276,24 @@ async def check_model(session, cfg):
     return {"ms": round((time.monotonic()-start)*1000)}
 
 
+def tool_limits(cfg, draft=None):
+    return {
+        "web_search": cfg["search_limit"] if draft is None and cfg["search"] != "off" else 0,
+        "run_python": cfg["python_limit"] if draft is None and cfg["python"] else 0,
+    }
+
+
+def tool_instructions(limits):
+    return (f"\n本题工具调用上限：联网搜索 web_search 最多 {limits['web_search']} 次，"
+            f"Python 计算 run_python 最多 {limits['run_python']} 次。"
+            "两类次数独立，按每次调用计数，同一轮多次调用分别计数，失败也占用次数。"
+            "仅在必要时使用工具，不必用完次数。不得调用剩余次数为 0 的工具。")
+
+
 def conversation(cfg, q, images, draft=None):
     protocol = cfg["protocol"]
-    system = SYSTEM + "\n" + cfg["prompt"]
+    limits = tool_limits(cfg, draft)
+    system = SYSTEM + "\n" + cfg["prompt"] + tool_instructions(limits)
     payload = dict(title=q.title, type=q.type, options=q.options)
     if draft is not None:
         system += ("\n你负责独立复核。先根据原题重新求解，再核对候选答案 draft（多项用 # 分隔）。"
@@ -309,8 +324,8 @@ def conversation(cfg, q, images, draft=None):
     else:
         history.insert(0, {"role": "system", "content": system})
         body.update(messages=history)
-    tools = [SEARCH] if cfg["search"] != "off" else []
-    if cfg["python"]:
+    tools = [SEARCH] if limits["web_search"] else []
+    if limits["run_python"]:
         tools.append(schema("run_python", "code",
                      "受限 Python 计算，务必 print 输出。可 import 下列库的常用数值函数：" +
                      (cfg["libraries"] or "无") + "。支持循环、函数、推导式。禁止对象方法、文件、网络。"))
@@ -358,13 +373,27 @@ async def solve(session, cfg, q, images=(), record=None, *, draft=None):
     if not cfg["model"]:
         raise Problem("请先在服务设置中填写模型名称和接口")
     protocol = cfg["protocol"]
-    url, headers, body, history, tools = conversation(cfg, q, images, draft)
+    url, headers, template, history, tools = conversation(cfg, q, images, draft)
+    remaining = tool_limits(cfg, draft)
     trace = []
-    for turn in range(4):
-        if draft is None and tools and turn < 3 and len(trace) < 4:
-            body["tools"] = tools
+    turn = stalled = 0
+    # Each productive turn spends at least one call. A model that only requests
+    # blocked tools gets a correction, then a final turn without tools.
+    while True:
+        turn += 1
+        body = template.copy()
+        available = [t for t in tools if remaining[t.get("function", t)["name"]] and stalled < 2]
+        note = f"本轮剩余：联网搜索 {remaining['web_search']} 次，Python 计算 {remaining['run_python']} 次。"
+        if available:
+            body["tools"] = available
         else:
-            body.pop("tools", None)
+            note += '本轮不再提供工具。请根据已有信息直接输出最终 JSON，无法确定则返回 {"answers":[]}。'
+        if protocol == "chat":
+            body["messages"] = [dict(history[0], content=history[0]["content"]+"\n"+note), *history[1:]]
+        else:
+            key = "system" if protocol == "anthropic" else "instructions"
+            body[key] += "\n" + note
+            body["messages" if protocol == "anthropic" else "input"] = history.copy()
         start = time.monotonic()
         data = await request(session, "POST", url, "模型", headers=headers, json=body)
         try:
@@ -376,27 +405,35 @@ async def solve(session, cfg, q, images=(), record=None, *, draft=None):
                 if record and isinstance(data, dict):
                     record("review" if draft is not None else "model", start, model=cfg["model"],
                            output=text, reasoning=reasoning, usage=data.get("usage", {}),
-                           finish=stop, turn=turn+1)
+                           finish=stop, turn=turn, budget=note)
             if stop in ("length", "content_filter", "max_tokens", "refusal", "failed", "incomplete"):
                 raise Problem("模型输出被截断或过滤，未写入缓存")
             if not calls:
                 return parse_answer(q, text), trace
-            if "tools" not in body or len(calls) + len(trace) > 4:
-                raise Problem("工具调用未启用或超出每题上限")
+            if not available:
+                raise Problem("已要求模型直接作答，但模型仍请求工具，请检查模型设置或提高对应工具的每题上限")
+            before = len(trace)
             replies = []
             for ident, fn in calls:
                 if not isinstance(ident, str) or not isinstance(fn["name"], str):
                     raise Problem("无效的工具调用")
+                name = fn["name"]
                 start = time.monotonic()
-                tool = dict(name=fn["name"], arguments=fn.get("arguments"),
-                            provider=cfg["search"] if fn["name"] == "web_search" else "Python")
-                if record:
-                    record("calling", start, **tool)
-                result = await invoke(session, cfg, fn)
-                if record:
-                    record("tool", start, **tool, result=result)
+                if not remaining.get(name):
+                    result = "Error: 此工具不可用或本题次数已用完，未执行。请使用其他可用工具或直接作答。"
+                    if record:
+                        record("blocked", start, name=name[:40], result=result)
+                else:
+                    remaining[name] -= 1
+                    tool = dict(name=name, arguments=fn.get("arguments"), left=remaining[name],
+                                provider=cfg["search"] if name == "web_search" else "Python")
+                    if record:
+                        record("calling", start, **tool)
+                    result = await invoke(session, cfg, fn)
+                    if record:
+                        record("tool", start, **tool, result=result)
+                    trace.append({"name": name, "error": result[:200] if result.startswith("Error:") else ""})
                 failed = result.startswith("Error:")
-                trace.append({"name": fn["name"][:40], "error": result[:200] if failed else ""})
                 if protocol == "anthropic":
                     replies.append(dict(type="tool_result", tool_use_id=ident, content=result, is_error=failed))
                 elif protocol == "responses":
@@ -405,6 +442,6 @@ async def solve(session, cfg, q, images=(), record=None, *, draft=None):
                     history.append(dict(role="tool", tool_call_id=ident, content=result))
             if replies:
                 history.append({"role": "user", "content": replies})
+            stalled = stalled+1 if len(trace) == before else 0
         except (KeyError, IndexError, AttributeError, TypeError):
             raise Problem(f"模型响应不符合 {protocol} 格式") from None
-    raise Problem("工具调用轮数过多")

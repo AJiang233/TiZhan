@@ -191,11 +191,18 @@
       </details>
     </article>
     <article class="card"><h2>工具调用</h2>
-      <p>需要模型支持工具调用。每题最多调用 4 次，开启搜索后查询词会发送给搜索提供商。</p>
+      <p>搜索和计算分别计数，每题重新开始。每项可填 0–32 次，填 0 表示禁用。需要模型支持工具调用。</p>
+      <div class="fields">
+        <label>每题最多搜索次数<input name="search_limit" type="number" min="0" max="32" step="1" required></label>
+        <label>每题最多 Python 计算次数<input name="python_limit" type="number" min="0" max="32" step="1" required></label>
+      </div>
+      <p id="toolAllowance"></p>
+      <p>系统提示词会说明上限和剩余次数。同一轮调用多次会逐次扣减，执行失败也占一次。增加上限可能增加费用和耗时，单题总超时仍然生效。</p>
       <label>联网搜索<select name="search"><option value="off">关闭</option><option value="deepseek">DeepSeek Search</option><option value="tavily">Tavily</option><option value="brave">Brave Search</option><option value="searxng">SearXNG</option></select></label>
       <label id="reuseField" class="check"><input type="checkbox" name="reuse_key">复用答题配置的 DeepSeek 官方密钥（清除独立搜索密钥）</label>
       <label id="searchKey">搜索 API Key<input type="password" name="search_key" autocomplete="new-password"></label>
-      <label id="countField">搜索结果数<input name="search_count" type="number" min="1" max="10" required></label>
+      <div id="countField"><label>每次搜索返回的结果条数<input name="search_count" type="number" min="1" max="10" required></label>
+        <p>查询词会发送给搜索提供商。返回条数不影响可搜索的次数。</p></div>
       <label id="searx">SearXNG 搜索地址（含 /search）<input type="url" name="searx"></label>
       <label class="check"><input name="python" type="checkbox">启用受限 Python 计算</label>
       <div id="pythonSettings"><label>Python 白名单<textarea name="libraries" rows="2" placeholder="math, statistics, numpy, scipy.integrate"></textarea></label>
